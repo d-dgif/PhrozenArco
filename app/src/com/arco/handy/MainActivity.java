@@ -1,0 +1,2599 @@
+package com.arco.handy;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+public class MainActivity extends Activity {
+
+    // ---------- 配色 ----------
+    static final int BG      = 0xFFFFF2F5;
+    static final int CARD    = 0xFFFFFFFF;
+    static final int CARD2   = 0xFFFFE6ED;
+    static final int LINEC   = 0xFFF6D0DC;
+    static final int TXT     = 0xFF2B1E24;
+    static final int SUB     = 0xFF9A7C88;
+    static final int ACCENT  = 0xFFE8466F;
+    static final int WARN    = 0xFFCC8A00;
+    static final int ERRC    = 0xFFD9364A;
+    static final int INFO    = 0xFF3E7BD8;
+
+    LinearLayout lastCard;
+
+    static final int TAB_DEVICE  = 0;
+    static final int TAB_CONTROL = 1;
+    static final int TAB_LEVEL   = 2;
+    static final int TAB_SETTINGS= 3;
+
+    // ---------- 存储 ----------
+    SharedPreferences sp;
+    ArrayList<JSONObject> printers = new ArrayList<JSONObject>();
+    int idx = 0;
+    int tab = TAB_DEVICE;
+
+    // ---------- 布局 ----------
+    LinearLayout root, content, nav;
+    TextView navD, navC, navL, navS;
+    BedMeshView meshView;
+    TextView meshInfo, meshRange;
+    ScheduledExecutorService meshSched;
+
+    // ---------- 设备页视图 ----------
+    TextView chip, fileNow, elapsed, left, filament, msg, tNoz, tgNoz, tBed, tgBed;
+    TextView speedTxt;
+    double speedFactor = 1.0;
+    String lastPrintState = "";
+    volatile boolean resettingSpeed = false;
+    TextView flowTxt;
+    double maxFlow = 12.0;
+    double flowNow = 0;
+    double lastFil = 0;
+    long lastFilTs = 0;
+    long lastFlowAdjust = 0;
+    Button btnPause, btnStop;
+    LinearLayout fileBox;
+    RingView ring;
+    ImageView camImg;
+    TextView camStatus;
+    TextView camLive, camLite;
+
+    // ---------- 控制页 ----------
+    int stepMm = 10;
+    double zStep = 0.01;
+    double estSec;
+    String estFile;
+    TextView liveTxt;
+    String material = "";
+    TextView[] matChips = new TextView[4];
+    TextView sliceTxt;
+    String sliceFil = "";
+    boolean flowFromSlice;
+    boolean autoFlow = false;
+    TextView flowAutoChip;
+    ImageView hdAvatar, sleepImg;
+    TextView sleepTxt, statTime, statFil, statJobs, statLong;
+    LinearLayout sleepCard;
+    TextView zOffTxt;
+    TextView[] zChips = new TextView[4];
+    TextView[] stepChips = new TextView[4];
+
+    // ---------- 轮询 ----------
+    ScheduledExecutorService sched;
+    Handler ui = new Handler(Looper.getMainLooper());
+    volatile boolean busy = false;
+
+    // ---------- 缩略图 ----------
+    final java.util.HashMap<String, Bitmap> thumbCache = new java.util.HashMap<String, Bitmap>();
+    ExecutorService thumbPool = Executors.newFixedThreadPool(4);
+
+    // ---------- 进退料 ----------
+    volatile boolean busyFeed = false;
+    int coolLeft = 0;
+    String coolBase = "";
+    TextView feedStatus;
+
+    // ---------- 摄像头 ----------
+    boolean camFlip = true;
+    volatile boolean camRunning = false;
+    volatile boolean camLiveMode = false;
+    Thread camThread;
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        try {
+            getWindow().setStatusBarColor(BG);
+            if (android.os.Build.VERSION.SDK_INT >= 23)
+                getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+        } catch (Exception e) { }
+        sp = getSharedPreferences("arco", MODE_PRIVATE);
+        loadPrefs();
+
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setBackgroundColor(BG);
+        content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(10), dp(16), dp(20));
+        sv.addView(content, new ScrollView.LayoutParams(-1, -2));
+        root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackgroundColor(0xFFFFF7FA);
+        nav.setPadding(0, dp(8), 0, dp(10));
+        navD = navItem("设备");
+        navC = navItem("控制");
+        navL = navItem("调平");
+        navS = navItem("设置");
+        nav.addView(navD, new LinearLayout.LayoutParams(0, -2, 1f));
+        nav.addView(navC, new LinearLayout.LayoutParams(0, -2, 1f));
+        nav.addView(navL, new LinearLayout.LayoutParams(0, -2, 1f));
+        nav.addView(navS, new LinearLayout.LayoutParams(0, -2, 1f));
+        root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
+
+        setContentView(root);
+
+        navD.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setTab(TAB_DEVICE); }
+        });
+        navC.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setTab(TAB_CONTROL); }
+        });
+        navL.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setTab(TAB_LEVEL); }
+        });
+        navS.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setTab(TAB_SETTINGS); }
+        });
+
+        if (printers.isEmpty()) { nav.setVisibility(View.GONE); showSetup(); }
+        else setTab(TAB_DEVICE);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!printers.isEmpty() && tab == TAB_DEVICE) { startPolling(); camStart(); }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopPolling();
+        camStop();
+    }
+
+    // ---------- 偏好 ----------
+    void loadPrefs() {
+        printers.clear();
+        try {
+            JSONArray a = new JSONArray(sp.getString("printers", "[]"));
+            for (int i = 0; i < a.length(); i++) printers.add(a.getJSONObject(i));
+        } catch (Exception e) { }
+        idx = sp.getInt("idx", 0);
+        if (idx >= printers.size()) idx = 0;
+    }
+
+    void savePrefs() {
+        try {
+            JSONArray a = new JSONArray();
+            for (JSONObject o : printers) a.put(o);
+            sp.edit().putString("printers", a.toString()).putInt("idx", idx).apply();
+        } catch (Exception e) { }
+    }
+
+    JSONObject cur() { return (idx >= 0 && idx < printers.size()) ? printers.get(idx) : null; }
+
+    String base() {
+        JSONObject o = cur();
+        return o == null ? null : o.optString("host", "");
+    }
+
+    String camUrl(boolean live) {
+        JSONObject o = cur();
+        if (o == null) return null;
+        String custom = o.optString("cam", "");
+        String b = o.optString("host", "");
+        if (custom.length() > 0) {
+            String u = custom;
+            if (!u.toLowerCase().startsWith("http")) u = "http://" + u;
+            return u;
+        }
+        return b + (live ? "/webcam/?action=stream" : "/webcam/?action=snapshot");
+    }
+
+    // ---------- 页签 ----------
+    void setTab(int t) {
+        tab = t;
+        stopPolling();
+        camStop();
+        stopMesh();
+        content.removeAllViews();
+        lastCard = null;
+        chip = null;
+        ring = null;
+        camImg = null;
+        nav.setVisibility(View.VISIBLE);
+        if (navD != null) {
+            navD.setTextColor(t == TAB_DEVICE ? ACCENT : SUB);
+            navC.setTextColor(t == TAB_CONTROL ? ACCENT : SUB);
+            navL.setTextColor(t == TAB_LEVEL ? ACCENT : SUB);
+            navS.setTextColor(t == TAB_SETTINGS ? ACCENT : SUB);
+        }
+        if (t == TAB_DEVICE) devicePage();
+        else if (t == TAB_CONTROL) controlPage();
+        else if (t == TAB_LEVEL) levelingPage();
+        else settingsPage();
+    }
+
+    // ---------- 首次配置 ----------
+    void showSetup() {
+        content.removeAllViews();
+        LinearLayout heroWrap = new LinearLayout(this);
+        heroWrap.setOrientation(LinearLayout.HORIZONTAL);
+        heroWrap.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(158), dp(158));
+        hlp.bottomMargin = dp(10);
+        ImageView hero = mascot(158, true);
+        heroWrap.addView(hero, hlp);
+        content.addView(heroWrap);
+        content.addView(tv("ARCO 3D", 26, TXT, true));
+        content.addView(tv("输入打印机（或云服务器）的网页地址，用一次就记住。", 13, SUB, false));
+        gap(18);
+
+        LinearLayout c = card();
+        c.addView(tv("地址", 12, SUB, false));
+        final EditText et = input();
+        et.setHint("http://地址:端口");
+        et.setText("http://");
+        c.addView(et);
+        c.addView(tv("只填到端口，不要带 / 后面的路径，也不要填 7125。", 11, SUB, false));
+        addCard(c);
+
+        Button b = btn("连接并进入", 0xFFFFFFFF, ACCENT, ACCENT);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String host = normHost(et.getText().toString());
+                if (host.length() == 0) { toast("地址不能为空"); return; }
+                testThenEnter(host);
+            }
+        });
+        content.addView(b);
+    }
+
+    void testThenEnter(final String host) {
+        toast("正在连接…");
+        new Thread(new Runnable() {
+            public void run() {
+                boolean ok; String err = "";
+                try { ok = http(host + "/server/info", "GET").contains("result"); }
+                catch (Exception e) { ok = false; err = e.toString(); }
+                final boolean fok = ok; final String ferr = err;
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (!fok) { toast("连不上：" + ferr); return; }
+                        JSONObject o = new JSONObject();
+                        try { o.put("name", "Arco"); o.put("host", host); } catch (Exception e) { }
+                        printers.add(o);
+                        idx = printers.size() - 1;
+                        savePrefs();
+                        nav.setVisibility(View.VISIBLE);
+                        setTab(TAB_DEVICE);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ---------- 设备页 ----------
+    void devicePage() {
+        if (!sp.getBoolean("noPreset", false)) {   // 一次性迁移：旧版本存的预设上限作废
+            sp.edit().putFloat("maxFlow", 0f).putString("material", "").putBoolean("noPreset", true).apply();
+        }
+        material = sp.getString("material", "");
+        maxFlow = sp.getFloat("maxFlow", 0f);
+        if (!sp.getBoolean("autoFlowDefault", false)) {   // 一次性迁移：默认关
+            sp.edit().putBoolean("autoFlow", false).putBoolean("autoFlowDefault", true).apply();
+        }
+        autoFlow = sp.getBoolean("autoFlow", false);
+        flowFromSlice = false;
+        header();
+
+        LinearLayout c1 = card();
+        ring = new RingView(this);
+        c1.addView(ring, new LinearLayout.LayoutParams(-1, dp(238)));
+        fileNow = tv("未在打印", 12, SUB, false);
+        fileNow.setGravity(Gravity.CENTER);
+        fileNow.setSingleLine(true);
+        fileNow.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        c1.addView(fileNow);
+        gap(12);
+
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        elapsed = tile(r1, "已打印");
+        left = tile(r1, "剩余");
+        filament = tile(r2, "挤出");
+        msg = tile(r2, "状态");
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+        rp.bottomMargin = dp(10);
+        c1.addView(r1, rp);
+        c1.addView(r2);
+
+        // 速度
+        LinearLayout spRow = new LinearLayout(this);
+        spRow.setOrientation(LinearLayout.HORIZONTAL);
+        spRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams spTop = new LinearLayout.LayoutParams(-1, -2);
+        spTop.topMargin = dp(14);
+        spRow.setLayoutParams(spTop);
+        spRow.setPadding(dp(13), dp(8), dp(8), dp(8));
+        spRow.setBackground(bgdc(CARD2, 12, LINEC));
+        spRow.addView(tv("打印速度", 11, SUB, false));
+        speedTxt = tv("100%", 18, TXT, true);
+        speedTxt.setPadding(dp(10), 0, 0, 0);
+        speedTxt.setGravity(Gravity.CENTER_VERTICAL);
+        spRow.addView(speedTxt, new LinearLayout.LayoutParams(0, -2, 1f));
+        liveTxt = tv("—", 11, SUB, false);
+        liveTxt.setPadding(0, 0, dp(4), 0);
+        spRow.addView(liveTxt);
+        Button minus = btn("−10%", TXT, 0xFFFFE8EE, LINEC);
+        Button plus = btn("+10%", TXT, 0xFFFFE8EE, LINEC);
+        minus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        minus.setPadding(dp(10), dp(7), dp(10), dp(7));
+        plus.setPadding(dp(10), dp(7), dp(10), dp(7));
+        LinearLayout.LayoutParams mb = new LinearLayout.LayoutParams(dp(64), dp(36));
+        mb.topMargin = 0;
+        LinearLayout.LayoutParams pb = new LinearLayout.LayoutParams(dp(64), dp(36));
+        pb.topMargin = 0;
+        pb.leftMargin = dp(6);
+        spRow.addView(minus, mb);
+        spRow.addView(plus, pb);
+        c1.addView(spRow);
+
+        // 材料（决定体积流量上限）
+        LinearLayout matRow = new LinearLayout(this);
+        matRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams matP = new LinearLayout.LayoutParams(-1, -2);
+        matP.topMargin = dp(10);
+        matRow.setLayoutParams(matP);
+        final String[] mats = {"PLA", "PETG", "ABS", "TPU"};
+        for (int i = 0; i < 4; i++) {
+            final String m2 = mats[i];
+            final int mi = i;
+            TextView mc = tv(m2 + " " + String.format(Locale.US, "%.0f", presetFlow(m2)),
+                    11, m2.equals(material) ? ACCENT : SUB, true);
+            mc.setGravity(Gravity.CENTER);
+            mc.setPadding(0, dp(8), 0, dp(8));
+            mc.setBackground(m2.equals(material) ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+            matChips[i] = mc;
+            LinearLayout.LayoutParams mp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+            mp2.rightMargin = dp(6);
+            mc.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    material = m2;
+                    maxFlow = presetFlow(m2);
+                    sp.edit().putString("material", m2).putFloat("maxFlow", (float) maxFlow).apply();
+                    for (int k = 0; k < 4; k++) {
+                        boolean on = (k == mi);
+                        matChips[k].setTextColor(on ? ACCENT : SUB);
+                        matChips[k].setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+                    }
+                    flowFromSlice = false;
+                    refreshFlowText();
+                    refreshSliceLabel();
+                    toast(m2 + " 上限 " + String.format(Locale.US, "%.1f", maxFlow) + " mm³/s");
+                }
+            });
+            matRow.addView(mc, mp2);
+        }
+        c1.addView(matRow);
+        sliceTxt = tv("", 11, SUB, false);
+        sliceTxt.setPadding(dp(2), dp(7), 0, 0);
+        c1.addView(sliceTxt);
+        refreshSliceLabel();
+
+        LinearLayout aRow = new LinearLayout(this);
+        aRow.setOrientation(LinearLayout.HORIZONTAL);
+        aRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams aP = new LinearLayout.LayoutParams(-1, -2);
+        aP.topMargin = dp(6);
+        aRow.setLayoutParams(aP);
+        aRow.addView(tv("超限自动降速", 11, SUB, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        flowAutoChip = tv(autoFlow ? "开" : "关", 12, autoFlow ? ACCENT : SUB, true);
+        flowAutoChip.setGravity(Gravity.CENTER);
+        flowAutoChip.setPadding(dp(14), dp(6), dp(14), dp(6));
+        flowAutoChip.setBackground(autoFlow ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+        aRow.addView(flowAutoChip);
+        c1.addView(aRow);
+        flowAutoChip.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                autoFlow = !autoFlow;
+                sp.edit().putBoolean("autoFlow", autoFlow).apply();
+                flowAutoChip.setText(autoFlow ? "开" : "关");
+                flowAutoChip.setTextColor(autoFlow ? ACCENT : SUB);
+                flowAutoChip.setBackground(autoFlow ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+                toast(autoFlow ? "超限会自动降速保护" : "只报警，不动速度");
+            }
+        });
+
+        // 体积流量
+        LinearLayout flRow = new LinearLayout(this);
+        flRow.setOrientation(LinearLayout.HORIZONTAL);
+        flRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams flTop = new LinearLayout.LayoutParams(-1, -2);
+        flTop.topMargin = dp(8);
+        flRow.setLayoutParams(flTop);
+        flRow.setPadding(dp(13), dp(8), dp(8), dp(8));
+        flRow.setBackground(bgdc(CARD2, 12, LINEC));
+        flRow.addView(tv("体积流量", 11, SUB, false));
+        flowTxt = tv(String.format(Locale.US, "— / %.1f", maxFlow), 13, TXT, true);
+        flowTxt.setPadding(dp(10), 0, 0, 0);
+        flRow.addView(flowTxt, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView fMinus = tv("−0.5", 12, TXT, true);
+        fMinus.setGravity(Gravity.CENTER);
+        fMinus.setBackground(bgdc(0xFFFFE8EE, 10, LINEC));
+        TextView fPlus = tv("+0.5", 12, TXT, true);
+        fPlus.setGravity(Gravity.CENTER);
+        fPlus.setBackground(bgdc(0xFFFFE8EE, 10, LINEC));
+        LinearLayout.LayoutParams fm = new LinearLayout.LayoutParams(dp(58), dp(36));
+        fm.topMargin = 0;
+        LinearLayout.LayoutParams fp2 = new LinearLayout.LayoutParams(dp(58), dp(36));
+        fp2.topMargin = 0;
+        fp2.leftMargin = dp(6);
+        flRow.addView(fMinus, fm);
+        flRow.addView(fPlus, fp2);
+        c1.addView(flRow);
+
+        refreshFlowText();
+
+        fMinus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setMaxFlow(-0.5); }
+        });
+        fPlus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setMaxFlow(0.5); }
+        });
+
+        minus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { changeSpeed(-10); }
+        });
+        plus.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { changeSpeed(10); }
+        });
+        speedTxt.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { gcode("M220 S100", "速度已复位 100%"); }
+        });
+        addCard(c1);
+
+        // 待机：纱雾趴在数位板上打瞌睡
+        sleepCard = card();
+        sleepCard.setBackground(bgdc(0xFFFFF0F5, 16, 0xFFF6CFDC));
+        sleepImg = new ImageView(this);
+        sleepImg.setImageResource(R.drawable.sagiri_sleep);
+        sleepImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        sleepImg.setBackground(bgdc(CARD2, 14, LINEC));
+        sleepImg.setClipToOutline(true);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, dp(168));
+        sleepCard.addView(sleepImg, slp);
+        sleepTxt = tv("主人不在，我先睡一会儿～", 13, ACCENT, true);
+        sleepTxt.setGravity(Gravity.CENTER);
+        sleepTxt.setPadding(0, dp(9), 0, 0);
+        sleepCard.addView(sleepTxt);
+        addCard(sleepCard);
+
+        // 摄像头
+        LinearLayout c2 = card();
+        LinearLayout ch = new LinearLayout(this);
+        ch.setOrientation(LinearLayout.HORIZONTAL);
+        ch.setGravity(Gravity.CENTER_VERTICAL);
+        ch.addView(tv("摄像头", 13, SUB, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        camLive = tv("实时", 12, TXT, true);
+        camLive.setPadding(dp(10), dp(5), dp(10), dp(5));
+        camLive.setBackground(bgd(CARD2, LINEC));
+        camLite = tv("省流", 12, SUB, false);
+        camLite.setPadding(dp(10), dp(5), dp(10), dp(5));
+        camLite.setBackground(bgd(CARD2, LINEC));
+        TextView camFlipBtn = tv("翻转", 12, SUB, false);
+        camFlipBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        camFlipBtn.setBackground(bgd(CARD2, LINEC));
+        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(-2, -2);
+        cl.rightMargin = dp(6);
+        ch.addView(camLive, cl);
+        ch.addView(camLite, cl);
+        camFlipBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                camFlip = !camFlip;
+                if (camImg != null) camImg.setRotation(camFlip ? 180f : 0f);
+                try { printers.get(idx).put("flip", camFlip); savePrefs(); } catch (Exception e) { }
+                toast(camFlip ? "画面已翻转 180°" : "画面已恢复正向");
+            }
+        });
+        ch.addView(camFlipBtn);
+        c2.addView(ch);
+        gap(10);
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackground(bgdc(0xFF000000, 12, LINEC));
+        camImg = new ImageView(this);
+        camImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        camFlip = printers.get(idx).optBoolean("flip", true);
+        if (camFlip) camImg.setRotation(180f);
+        frame.addView(camImg, new FrameLayout.LayoutParams(-1, -1));
+        camStatus = tv("连接中…", 12, SUB, false);
+        FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+        frame.addView(camStatus, fp);
+        c2.addView(frame, new LinearLayout.LayoutParams(-1, dp(200)));
+        addCard(c2);
+
+        camLive.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setCamMode(true); }
+        });
+        camLite.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setCamMode(false); }
+        });
+
+        // 温度 + 操作
+        LinearLayout c3 = card();
+        c3.addView(tv("温度", 13, SUB, false));
+        gap(10);
+        LinearLayout tp = new LinearLayout(this);
+        tp.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout tt1 = tempTile("喷嘴");
+        tNoz = (TextView) tt1.getChildAt(1);
+        tgNoz = (TextView) tt1.getChildAt(0);
+        LinearLayout tt2 = tempTile("热床");
+        tBed = (TextView) tt2.getChildAt(1);
+        tgBed = (TextView) tt2.getChildAt(0);
+        LinearLayout.LayoutParams tp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        tp1.rightMargin = dp(5);
+        LinearLayout.LayoutParams tp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        tp2.leftMargin = dp(5);
+        tp.addView(tt1, tp1);
+        tp.addView(tt2, tp2);
+        c3.addView(tp);
+        gap(14);
+
+        LinearLayout ops = new LinearLayout(this);
+        ops.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams opTop = new LinearLayout.LayoutParams(-1, -2);
+        opTop.topMargin = dp(14);
+        ops.setLayoutParams(opTop);
+        btnPause = btn("暂停打印", WARN, 0x24FFAB00, 0x55CC8A00);
+        btnStop = btn("取消打印", ERRC, 0x1FD9364A, 0x55D9364A);
+        btnPause.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnStop.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        LinearLayout.LayoutParams op1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        op1.rightMargin = dp(5);
+        op1.topMargin = 0;
+        LinearLayout.LayoutParams op2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        op2.leftMargin = dp(5);
+        op2.topMargin = 0;
+        ops.addView(btnPause, op1);
+        ops.addView(btnStop, op2);
+        c1.addView(ops);
+
+        btnPause.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean paused = "继续打印".contentEquals(btnPause.getText());
+                op(paused ? "/printer/print/resume" : "/printer/print/pause",
+                        paused ? "已继续打印" : "已暂停");
+            }
+        });
+        btnStop.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("取消打印？", "已打印的部分作废，且无法恢复。", "cancel", "已取消打印");
+            }
+        });
+        addCard(c3);
+
+        // 文件
+        LinearLayout c4 = card();
+        LinearLayout fh = new LinearLayout(this);
+        fh.setOrientation(LinearLayout.HORIZONTAL);
+        fh.setGravity(Gravity.CENTER_VERTICAL);
+        fh.addView(tv("打印文件", 13, SUB, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView rf = tv("刷新", 12, SUB, false);
+        rf.setPadding(dp(10), dp(4), 0, dp(4));
+        rf.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { loadFiles(); }
+        });
+        fh.addView(rf);
+        c4.addView(fh);
+        gap(4);
+        fileBox = new LinearLayout(this);
+        fileBox.setOrientation(LinearLayout.VERTICAL);
+        c4.addView(fileBox);
+        addCard(c4);
+
+        loadFiles();
+        startPolling();
+        setCamMode(camLiveMode);
+    }
+
+    ImageView mascot(int sizeDp, boolean circle) {
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(R.drawable.sagiri_face);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        if (circle) {
+            iv.setBackground(bgdc(CARD2, sizeDp / 2, LINEC));
+            iv.setClipToOutline(true);
+        }
+        return iv;
+    }
+
+    void header() {
+        LinearLayout hd = new LinearLayout(this);
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = tv(printers.get(idx).optString("name", "Arco"), 18, TXT, true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        hd.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        LinearLayout.LayoutParams avp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        avp.rightMargin = dp(8);
+        hdAvatar = mascot(44, true);
+        hd.addView(hdAvatar, avp);
+
+        chip = tv("待机", 12, SUB, true);
+        chip.setPadding(dp(11), dp(5), dp(11), dp(5));
+        chip.setBackground(bgd(CARD2, LINEC));
+        hd.addView(chip);
+
+        TextView sw = tv("切换", 12, SUB, false);
+        sw.setPadding(dp(12), dp(6), 0, dp(6));
+        sw.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (printers.size() < 2) { setTab(TAB_SETTINGS); return; }
+                idx = (idx + 1) % printers.size();
+                savePrefs();
+                setTab(TAB_DEVICE);
+                toast("已切换到 " + printers.get(idx).optString("name"));
+            }
+        });
+        hd.addView(sw);
+        content.addView(hd);
+        gap(2);
+    }
+
+    // ---------- 控制页 ----------
+    void controlPage() {
+        LinearLayout hd = new LinearLayout(this);
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(Gravity.CENTER_VERTICAL);
+        hd.addView(tv("运动控制", 18, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView sw = tv("切换设备", 12, SUB, false);
+        sw.setPadding(dp(10), dp(6), 0, dp(6));
+        sw.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (printers.size() < 2) { toast("只添加了一台"); return; }
+                idx = (idx + 1) % printers.size();
+                savePrefs();
+                setTab(TAB_CONTROL);
+            }
+        });
+        hd.addView(sw);
+        content.addView(hd);
+        content.addView(tv(printers.get(idx).optString("name", "Arco"), 12, SUB, false));
+        gap(12);
+
+        // 步进
+        LinearLayout cStep = card();
+        cStep.addView(tv("步进距离", 12, SUB, false));
+        gap(8);
+        LinearLayout steps = new LinearLayout(this);
+        steps.setOrientation(LinearLayout.HORIZONTAL);
+        int[] vals = {1, 10, 50, 100};
+        for (int i = 0; i < 4; i++) {
+            final int val = vals[i];
+            TextView t = tv(val + "mm", 13, val == stepMm ? ACCENT : SUB, true);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, dp(10), 0, dp(10));
+            t.setBackground(val == stepMm ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+            stepChips[i] = t;
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
+            p.rightMargin = dp(6);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    stepMm = val;
+                    for (int k = 0; k < 4; k++) {
+                        boolean on = (k == indexOf(vals, val));
+                        stepChips[k].setTextColor(on ? ACCENT : SUB);
+                        stepChips[k].setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+                    }
+                }
+            });
+            steps.addView(t, p);
+        }
+        cStep.addView(steps);
+        addCard(cStep);
+
+        // 十字键
+        LinearLayout cJog = card();
+        cJog.addView(tv("点动", 12, SUB, false));
+        gap(10);
+
+        LinearLayout rowZ1 = new LinearLayout(this);
+        rowZ1.setOrientation(LinearLayout.HORIZONTAL);
+        rowZ1.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ1.addView(jogBtn("Z+"), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ1.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowZ1);
+
+        LinearLayout rowXY = new LinearLayout(this);
+        rowXY.setOrientation(LinearLayout.HORIZONTAL);
+        rowXY.addView(jogBtn("X-"), new LinearLayout.LayoutParams(0, -2, 1f));
+        Button home = btn("回原点", TXT, CARD2, LINEC);
+        home.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(0, -2, 1f);
+        hp.leftMargin = dp(6);
+        hp.rightMargin = dp(6);
+        home.setLayoutParams(hp);
+        home.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("回原点", "执行 G28，三轴全部归位。", "gcode:G28", "已执行回原点");
+            }
+        });
+        rowXY.addView(home);
+        rowXY.addView(jogBtn("X+"), new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowXY);
+
+        LinearLayout rowZ2 = new LinearLayout(this);
+        rowZ2.setOrientation(LinearLayout.HORIZONTAL);
+        rowZ2.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ2.addView(jogBtn("Z-"), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ2.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowZ2);
+
+        LinearLayout rowY = new LinearLayout(this);
+        rowY.setOrientation(LinearLayout.HORIZONTAL);
+        Button y1 = jogBtn("Y-");
+        Button y2 = jogBtn("Y+");
+        LinearLayout.LayoutParams yp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        yp1.rightMargin = dp(6);
+        rowY.addView(y1, yp1);
+        rowY.addView(y2, new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowY);
+
+        cJog.addView(tv("移动前需先回原点；打印过程中请勿点动。", 11, SUB, false));
+        addCard(cJog);
+
+        // 校准
+        LinearLayout cCal = card();
+        cCal.addView(tv("校准", 12, SUB, false));
+        gap(8);
+        Button zt = btn("校准左右 Z", TXT, CARD2, LINEC);
+        zt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        zt.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("校准左右 Z",
+                        "执行 Z_TILT_ADJUST：探针在左右两点各测一次，自动修正两侧 Z 高度。需先回原点。",
+                        "gcode:Z_TILT_ADJUST", "已开始校准左右 Z");
+            }
+        });
+        cCal.addView(zt);
+        cCal.addView(tv("第一层一边偏厚一边偏薄、或换过 Z 皮带后用。执行前请确认已回原点、探针已放下。", 11, SUB, false));
+        addCard(cCal);
+
+        // 温度设定
+        LinearLayout cT = card();
+        cT.addView(tv("设定温度", 12, SUB, false));
+        gap(8);
+        LinearLayout trow1 = new LinearLayout(this);
+        trow1.setOrientation(LinearLayout.HORIZONTAL);
+        trow1.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText eNoz = input();
+        eNoz.setHint("喷嘴温度");
+        eNoz.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams ep1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        ep1.rightMargin = dp(8);
+        ep1.topMargin = 0;
+        trow1.addView(eNoz, ep1);
+        Button bn = btn("设定", 0xFFFFFFFF, ACCENT, ACCENT);
+        bn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        bn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), -2));
+        bn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String s = eNoz.getText().toString().trim();
+                if (s.length() == 0) { toast("先填温度"); return; }
+                gcode("M104 S" + s, "喷嘴目标已设为 " + s + "°");
+            }
+        });
+        trow1.addView(bn);
+        cT.addView(trow1);
+
+        gap(8);
+        LinearLayout trow2 = new LinearLayout(this);
+        trow2.setOrientation(LinearLayout.HORIZONTAL);
+        trow2.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText eBed = input();
+        eBed.setHint("热床温度");
+        eBed.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams ep2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        ep2.rightMargin = dp(8);
+        ep2.topMargin = 0;
+        trow2.addView(eBed, ep2);
+        Button bb = btn("设定", 0xFFFFFFFF, ACCENT, ACCENT);
+        bb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        bb.setLayoutParams(new LinearLayout.LayoutParams(dp(84), -2));
+        bb.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String s = eBed.getText().toString().trim();
+                if (s.length() == 0) { toast("先填温度"); return; }
+                gcode("M140 S" + s, "热床目标已设为 " + s + "°");
+            }
+        });
+        trow2.addView(bb);
+        cT.addView(trow2);
+        addCard(cT);
+
+        // 挤出 & 电机
+        LinearLayout cE = card();
+        cE.addView(tv("冲刷 / 进退料（全自动）", 12, SUB, false));
+        gap(6);
+        feedStatus = tv("点一下自动加热并挤出；30 秒内可反复点，最后一次后 30 秒降温", 11, SUB, false);
+        cE.addView(feedStatus);
+        gap(10);
+
+        LinearLayout erow = new LinearLayout(this);
+        erow.setOrientation(LinearLayout.HORIZONTAL);
+        Button e1 = btn("退料 50mm", WARN, 0x24FFAB00, 0x55CC8A00);
+        Button e2 = btn("进料 150mm", 0xFFFFFFFF, ACCENT, ACCENT);
+        e1.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        e2.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams epa = new LinearLayout.LayoutParams(0, -2, 1f);
+        epa.rightMargin = dp(6);
+        erow.addView(e1, epa);
+        erow.addView(e2, new LinearLayout.LayoutParams(0, -2, 1f));
+        cE.addView(erow);
+        gap(8);
+
+        LinearLayout tips = new LinearLayout(this);
+        tips.setOrientation(LinearLayout.HORIZONTAL);
+        TextView t1 = tv("退料 220°C", 11, SUB, false);
+        t1.setBackground(bgdc(CARD2, 8, LINEC));
+        t1.setPadding(dp(9), dp(5), dp(9), dp(5));
+        TextView t2 = tv("进料 250°C · 150mm", 11, SUB, false);
+        t2.setBackground(bgdc(CARD2, 8, LINEC));
+        t2.setPadding(dp(9), dp(5), dp(9), dp(5));
+        LinearLayout.LayoutParams tp2 = new LinearLayout.LayoutParams(-2, -2);
+        tp2.leftMargin = dp(6);
+        tips.addView(t1);
+        tips.addView(t2, tp2);
+        cE.addView(tips);
+        cE.addView(tv("进料 150mm 用来冲掉前一种颜色，不够就再点；退料 50mm 用于换料前收回。", 11, SUB, false));
+
+        Button unmotor = btn("解锁电机 (M84)", TXT, CARD2, LINEC);
+        unmotor.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("解锁电机", "关闭所有电机，轴可以手动拖动。", "gcode:M84", "电机已解锁");
+            }
+        });
+        cE.addView(unmotor);
+        addCard(cE);
+
+        // 手动挤出（Fluidd 同款：距离 + 速度）
+        LinearLayout cM = card();
+        cM.addView(tv("手动挤出", 12, SUB, false));
+        gap(8);
+
+        LinearLayout rDist = new LinearLayout(this);
+        rDist.setOrientation(LinearLayout.HORIZONTAL);
+        rDist.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lDist = tv("挤出距离", 12, SUB, false);
+        lDist.setWidth(dp(72));
+        rDist.addView(lDist);
+        final EditText eDist = input();
+        eDist.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        eDist.setText("10");
+        LinearLayout.LayoutParams dp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        dp1.topMargin = 0;
+        rDist.addView(eDist, dp1);
+        rDist.addView(tv("mm", 12, SUB, false));
+        cM.addView(rDist);
+
+        gap(14);
+        LinearLayout rSpeed = new LinearLayout(this);
+        rSpeed.setOrientation(LinearLayout.HORIZONTAL);
+        rSpeed.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lSpeed = tv("挤出速度", 12, SUB, false);
+        lSpeed.setWidth(dp(72));
+        rSpeed.addView(lSpeed);
+        final EditText eSpeed = input();
+        eSpeed.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        eSpeed.setText("5");
+        LinearLayout.LayoutParams sp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        sp1.topMargin = 0;
+        rSpeed.addView(eSpeed, sp1);
+        TextView unit = tv("mm/s", 12, SUB, false);
+        unit.setPadding(dp(8), 0, 0, 0);
+        rSpeed.addView(unit);
+        cM.addView(rSpeed);
+
+        gap(12);
+        final TextView mFlow = tv("", 11, SUB, false);
+        mFlow.setText("体积流量 ≈ " + flowOf(eDist, eSpeed) + " mm³/s");
+        cM.addView(mFlow);
+
+        TextWatcher tw = new TextWatcher() {
+            public void beforeTextChanged(CharSequence s2, int a, int b2, int c) { }
+            public void onTextChanged(CharSequence s2, int a, int b2, int c) { }
+            public void afterTextChanged(Editable e2) {
+                mFlow.setText("体积流量 ≈ " + flowOf(eDist, eSpeed) + " mm³/s");
+            }
+        };
+        eDist.addTextChangedListener(tw);
+        eSpeed.addTextChangedListener(tw);
+
+        gap(10);
+        LinearLayout mrow = new LinearLayout(this);
+        mrow.setOrientation(LinearLayout.HORIZONTAL);
+        Button back = btn("回抽", WARN, 0x24FFAB00, 0x55CC8A00);
+        Button push = btn("挤出", 0xFFFFFFFF, ACCENT, ACCENT);
+        LinearLayout.LayoutParams bp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        bp1.rightMargin = dp(6);
+        bp1.topMargin = 0;
+        LinearLayout.LayoutParams bp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        bp2.topMargin = 0;
+        mrow.addView(back, bp1);
+        mrow.addView(push, bp2);
+        cM.addView(mrow);
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { manualExtrude(-1, eDist, eSpeed); }
+        });
+        push.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { manualExtrude(1, eDist, eSpeed); }
+        });
+        cM.addView(tv("喷嘴须 ≥170°C 才能挤出；F 值按 速度×60 换算（Klipper 的速度单位是 mm/min）。", 11, SUB, false));
+        addCard(cM);
+
+        // Z 轴偏移
+        LinearLayout cZ = card();
+        cZ.addView(tv("Z 轴偏移", 12, SUB, false));
+        gap(6);
+        zOffTxt = tv("当前 0.000 mm", 16, TXT, true);
+        cZ.addView(zOffTxt);
+        gap(14);
+
+        LinearLayout zsteps = new LinearLayout(this);
+        zsteps.setOrientation(LinearLayout.HORIZONTAL);
+        final double[] zvals = {0.005, 0.01, 0.025, 0.05};
+        String[] znames = {"0.005", "0.01", "0.025", "0.05"};
+        for (int i = 0; i < 4; i++) {
+            final double zv = zvals[i];
+            final int idx2 = i;
+            TextView t3 = tv(znames[i], 12, zv == zStep ? ACCENT : SUB, true);
+            t3.setGravity(Gravity.CENTER);
+            t3.setPadding(0, dp(9), 0, dp(9));
+            t3.setBackground(zv == zStep ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+            zChips[i] = t3;
+            LinearLayout.LayoutParams p3 = new LinearLayout.LayoutParams(0, -2, 1f);
+            p3.rightMargin = dp(6);
+            t3.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    zStep = zv;
+                    for (int k = 0; k < 4; k++) {
+                        boolean on = (k == idx2);
+                        zChips[k].setTextColor(on ? ACCENT : SUB);
+                        zChips[k].setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+                    }
+                }
+            });
+            zsteps.addView(t3, p3);
+        }
+        cZ.addView(zsteps);
+
+        gap(12);
+        LinearLayout zrow = new LinearLayout(this);
+        zrow.setOrientation(LinearLayout.HORIZONTAL);
+        Button zDown = btn("降低 ▼", WARN, 0x24FFAB00, 0x55CC8A00);
+        Button zUp = btn("抬高 ▲", 0xFFFFFFFF, ACCENT, ACCENT);
+        LinearLayout.LayoutParams zp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        zp1.rightMargin = dp(6);
+        zp1.topMargin = 0;
+        LinearLayout.LayoutParams zp2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        zp2.topMargin = 0;
+        zrow.addView(zDown, zp1);
+        zrow.addView(zUp, zp2);
+        cZ.addView(zrow);
+        cZ.addView(tv("降低＝喷嘴更贴近床（首层更压），抬高＝间隙变大。打印首层时点，立刻生效。", 11, SUB, false));
+        addCard(cZ);
+
+        zDown.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { zAdjust(-zStep); }
+        });
+        zUp.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { zAdjust(zStep); }
+        });
+
+        e1.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { feedSequence(-1); }
+        });
+        e2.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { feedSequence(1); }
+        });
+        refreshZ();
+    }
+
+    int indexOf(int[] arr, int v) {
+        for (int i = 0; i < arr.length; i++) if (arr[i] == v) return i;
+        return 0;
+    }
+
+    Button jogBtn(String label) {
+        final String lab = label;
+        Button b = btn(label, TXT, CARD2, LINEC);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String axis = lab.substring(0, 1);
+                int dir = lab.charAt(1) == '+' ? 1 : -1;
+                int dist = stepMm * dir;
+                int feed = "Z".equals(axis) ? 300 : 600;
+                gcode("G91\nG1 " + axis + dist + " F" + feed + "\nG90", "已移动 " + lab + " " + stepMm + "mm");
+            }
+        });
+        return b;
+    }
+
+    void feedSequence(final int dir) {
+        if (busyFeed) { toast("正在加热/挤出，请稍等"); return; }
+        final String b = base();
+        if (b == null) return;
+        final int temp = dir > 0 ? 250 : 220;
+        final int dist = dir > 0 ? 150 : -50;
+        final String doneLabel = dir > 0 ? "已进料 150mm" : "已退料 50mm";
+        busyFeed = true;
+        postFeed("检查状态…");
+
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    String st = printState(b);
+                    if ("printing".equals(st) || "paused".equals(st)) {
+                        postFeed("已取消：正在打印");
+                        postFeedToast("打印中不能进退料");
+                        return;
+                    }
+
+                    double cur = extruderTemp(b);
+                    if (cur < temp - 5) {
+                        postFeed("加热中 " + (int) cur + "/" + temp + "°C");
+                        gscript(b, "M104 S" + temp);
+                        boolean reached = false;
+                        long t0 = System.currentTimeMillis();
+                        while (System.currentTimeMillis() - t0 < 120000) {
+                            Thread.sleep(1000);
+                            cur = extruderTemp(b);
+                            postFeed("加热中 " + (int) cur + "/" + temp + "°C");
+                            if (cur >= temp - 5) { reached = true; break; }
+                        }
+                        if (!reached) {
+                            gscript(b, "M104 S0");
+                            postFeed("加热超时，已关闭加热");
+                            postFeedToast("加热超时（120 秒未到温）");
+                            return;
+                        }
+                    }
+
+                    postFeed("挤出中…");
+                    gscript(b, "G91\nG1 E" + dist + " F400\nG90");
+                    postFeed(doneLabel + " · 30 秒内可继续点");
+                    postFeedToast(doneLabel);
+                    startCool(b);
+                } catch (Exception e) {
+                    postFeed("失败：" + e.getMessage());
+                    postFeedToast("失败：" + e.getMessage());
+                } finally {
+                    busyFeed = false;
+                }
+            }
+        }).start();
+    }
+
+    // 冷却倒计时：每次都重置，以最后一次点击为准
+    Runnable coolTick = new Runnable() {
+        public void run() {
+            if (coolLeft > 0) {
+                postFeed("可继续点 · " + coolLeft + " 秒后降温");
+                coolLeft--;
+                ui.postDelayed(coolTick, 1000);
+                return;
+            }
+            final String b = coolBase;
+            postFeed("降温中…");
+            new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        String st = printState(b);
+                        if ("printing".equals(st) || "paused".equals(st)) {
+                            postFeed("正在打印，跳过降温");
+                            return;
+                        }
+                        gscript(b, "M104 S0");
+                        postFeed("喷嘴已降温（目标 0°C）");
+                        postFeedToast("喷嘴已开始降温");
+                    } catch (Exception e) {
+                        postFeed("降温失败：" + e.getMessage());
+                    }
+                }
+            }).start();
+        }
+    };
+
+    void startCool(final String b) {
+        ui.post(new Runnable() {
+            public void run() {
+                coolBase = b;
+                coolLeft = 30;
+                ui.removeCallbacks(coolTick);
+                ui.postDelayed(coolTick, 1000);
+            }
+        });
+    }
+
+    String printState(String b) throws Exception {
+        return new JSONObject(http(b + "/printer/objects/query?print_stats", "GET"))
+                .getJSONObject("result").getJSONObject("status").getJSONObject("print_stats")
+                .optString("state", "standby");
+    }
+
+    double extruderTemp(String b) throws Exception {
+        return new JSONObject(http(b + "/printer/objects/query?extruder", "GET"))
+                .getJSONObject("result").getJSONObject("status").getJSONObject("extruder")
+                .optDouble("temperature", 0);
+    }
+
+    void zAdjust(double delta) {
+        String sgn = String.format(Locale.US, "%.3f", delta);
+        gcode("SET_GCODE_OFFSET Z_ADJUST=" + sgn + " MOVE=1 MOVE_SPEED=50",
+                (delta > 0 ? "抬高 " : "降低 ") + String.format(Locale.US, "%.3f", Math.abs(delta)) + "mm");
+        ui.postDelayed(new Runnable() {
+            public void run() { refreshZ(); }
+        }, 900);
+    }
+
+    void refreshZ() {
+        final String b = base();
+        if (b == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    JSONArray org = new JSONObject(http(b + "/printer/objects/query?gcode_move", "GET"))
+                            .getJSONObject("result").getJSONObject("status").getJSONObject("gcode_move")
+                            .getJSONArray("homing_origin");
+                    final double z = org.optDouble(2, 0);
+                    ui.post(new Runnable() {
+                        public void run() {
+                            if (zOffTxt != null) {
+                                zOffTxt.setText(String.format(Locale.US, "当前 %+.3f mm", z));
+                                zOffTxt.setTextColor(Math.abs(z) > 0.0001 ? ACCENT : TXT);
+                            }
+                        }
+                    });
+                } catch (Exception e) { }
+            }
+        }).start();
+    }
+
+    String flowOf(EditText d, EditText v) {
+        double mm = parseD(d, 10);
+        double sp = parseD(v, 5);
+        return String.format(Locale.US, "%.1f", sp * 2.405);
+    }
+
+    double parseD(EditText e, double def) {
+        try { return Double.parseDouble(e.getText().toString().trim()); } catch (Exception ex) { return def; }
+    }
+
+    void manualExtrude(int dir, EditText d, EditText v) {
+        double mm = parseD(d, 10);
+        double sp = parseD(v, 5);
+        if (mm <= 0) { toast("距离要大于 0"); return; }
+        if (sp <= 0) { toast("速度要大于 0"); return; }
+        if (mm > 300) mm = 300;
+        if (sp > 30) sp = 30;
+        int f = (int) Math.round(sp * 60);
+        String script = "G91\nG1 E" + String.format(Locale.US, "%.1f", dir * mm) + " F" + f + "\nG90";
+        gcode(script, (dir > 0 ? "挤出 " : "回抽 ") + String.format(Locale.US, "%.1f", mm) + "mm @" + String.format(Locale.US, "%.1f", sp) + "mm/s");
+    }
+
+    void gscript(String base, String script) throws Exception {
+        String json = "{\"script\":\"" + esc(script) + "\"}";
+        httpPost(base + "/printer/gcode/script", json);
+    }
+
+    void postFeed(final String s) {
+        ui.post(new Runnable() {
+            public void run() { if (feedStatus != null) feedStatus.setText(s); }
+        });
+    }
+
+    void postFeedToast(final String s) {
+        ui.post(new Runnable() {
+            public void run() { toast(s); }
+        });
+    }
+
+    void gcode(final String script, final String okText) {
+        final String b = base();
+        if (b == null) return;
+        busy = true;
+        toast("发送中…");
+        new Thread(new Runnable() {
+            public void run() {
+                String err = null;
+                try { httpPost(b + "/printer/gcode/script", "{\"script\":\"" + esc(script) + "\"}"); }
+                catch (Exception e) { err = e.getMessage(); }
+                final String ferr = err;
+                ui.post(new Runnable() {
+                    public void run() {
+                        busy = false;
+                        toast(ferr == null ? okText : ("被拒绝：" + ferr));
+                        new Thread(new Runnable() { public void run() { pollOnce(); } }).start();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ---------- 调平页 ----------
+    void levelingPage() {
+        LinearLayout hd = new LinearLayout(this);
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(Gravity.CENTER_VERTICAL);
+        hd.addView(tv("调平", 18, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView rf = tv("刷新", 12, SUB, false);
+        rf.setPadding(dp(10), dp(6), 0, dp(6));
+        rf.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { fetchMesh(); }
+        });
+        hd.addView(rf);
+        content.addView(hd);
+        content.addView(tv(printers.get(idx).optString("name", "Arco"), 12, SUB, false));
+        gap(12);
+
+        LinearLayout c1 = card();
+        c1.addView(tv("床网调平", 12, SUB, false));
+        gap(8);
+        Button g28 = btn("回原点 (G28)", TXT, CARD2, LINEC);
+        g28.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("回原点", "执行 G28，三轴全部归位。", "gcode:G28", "已回原点");
+            }
+        });
+        c1.addView(g28);
+
+        Button bm = btn("开始自动调平", 0xFFFFFFFF, ACCENT, ACCENT);
+        bm.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                confirm("自动调平",
+                        "执行 BED_MESH_CALIBRATE：逐点探测后生成床网并应用。建议热床先预热到打印温度，热胀会影响基准。",
+                        "gcode:BED_MESH_CALIBRATE", "已开始自动调平");
+            }
+        });
+        c1.addView(bm);
+        c1.addView(tv("调平过程中不要碰机器，震动会把探针读数带偏。", 11, SUB, false));
+        addCard(c1);
+
+        LinearLayout c2 = card();
+        c2.addView(tv("床网数据", 12, SUB, false));
+        gap(6);
+        meshInfo = tv("读取中…", 12, SUB, false);
+        c2.addView(meshInfo);
+        meshRange = tv("—", 12, SUB, false);
+        c2.addView(meshRange);
+        gap(10);
+
+        meshView = new BedMeshView(this);
+        c2.addView(meshView, new LinearLayout.LayoutParams(-1, dp(300)));
+        c2.addView(tv("蓝＝低、绿＝接近基准、红＝高；格内数字是探测点的实际高度（mm）。", 11, SUB, false));
+        addCard(c2);
+
+        startMesh();
+        fetchMesh();
+    }
+
+    void startMesh() {
+        stopMesh();
+        if (base() == null) return;
+        meshSched = Executors.newSingleThreadScheduledExecutor();
+        meshSched.scheduleWithFixedDelay(new Runnable() {
+            public void run() { fetchMesh(); }
+        }, 0, 3, TimeUnit.SECONDS);
+    }
+
+    void stopMesh() {
+        if (meshSched != null) { meshSched.shutdownNow(); meshSched = null; }
+    }
+
+    void fetchMesh() {
+        final String b = base();
+        if (b == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                JSONObject bmo = null;
+                String err = null;
+                try {
+                    bmo = new JSONObject(http(b + "/printer/objects/query?bed_mesh", "GET"))
+                            .getJSONObject("result").getJSONObject("status").getJSONObject("bed_mesh");
+                } catch (Exception e) { err = e.getMessage(); }
+
+                final JSONObject fbm = bmo;
+                final String ferr = err;
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (meshInfo == null) return;
+                        if (fbm == null) {
+                            meshInfo.setText("读取失败：" + ferr);
+                            return;
+                        }
+                        JSONArray pm = fbm.optJSONArray("probed_matrix");
+                        double[][] data = parseMatrix(pm);
+                        if (data == null) {
+                            meshInfo.setText("还没有床网数据，先点上面的「开始自动调平」");
+                            meshRange.setText("—");
+                            meshView.setData(null);
+                            return;
+                        }
+                        int rows = data.length, cols = data[0].length;
+                        String prof = fbm.optString("profile_name", "");
+                        meshInfo.setText("探测阵列 " + cols + " × " + rows
+                                + (prof.length() > 0 ? "　·　已启用 profile：" + prof : ""));
+
+                        double mn = Double.MAX_VALUE, mx = -Double.MAX_VALUE;
+                        for (double[] row : data) {
+                            for (double v : row) {
+                                if (Double.isNaN(v)) continue;
+                                if (v < mn) mn = v;
+                                if (v > mx) mx = v;
+                            }
+                        }
+                        if (mx == -Double.MAX_VALUE) {
+                            meshRange.setText("数据无效");
+                            meshView.setData(null);
+                            return;
+                        }
+                        meshRange.setText(String.format(Locale.US,
+                                "最低 %.3f mm　·　最高 %.3f mm　·　极差 %.3f mm", mn, mx, mx - mn));
+                        meshView.setData(data);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    double[][] parseMatrix(JSONArray pm) {
+        if (pm == null || pm.length() == 0) return null;
+        int rows = pm.length();
+        int cols = 0;
+        for (int r = 0; r < rows; r++) {
+            JSONArray line = pm.optJSONArray(r);
+            if (line != null && line.length() > cols) cols = line.length();
+        }
+        if (cols == 0) return null;
+        double[][] d = new double[rows][cols];
+        for (int r = 0; r < rows; r++) {
+            JSONArray line = pm.optJSONArray(r);
+            for (int c = 0; c < cols; c++) {
+                if (line == null || c >= line.length() || line.isNull(c)) d[r][c] = Double.NaN;
+                else d[r][c] = line.optDouble(c, Double.NaN);
+            }
+        }
+        return d;
+    }
+
+    // ---------- 设置页 ----------
+    void settingsPage() {
+        LinearLayout hd = new LinearLayout(this);
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(Gravity.CENTER_VERTICAL);
+        hd.addView(tv("打印机", 18, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        content.addView(hd);
+        gap(12);
+
+        for (int i = 0; i < printers.size(); i++) {
+            final int fi = i;
+            LinearLayout row = card();
+            LinearLayout line = new LinearLayout(this);
+            line.setOrientation(LinearLayout.HORIZONTAL);
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.addView(tv(printers.get(i).optString("name"), 15, TXT, true));
+            TextView u = tv(printers.get(i).optString("host"), 11, SUB, false);
+            u.setSingleLine(true);
+            u.setEllipsize(TextUtils.TruncateAt.END);
+            texts.addView(u);
+            line.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView st = tv(i == idx ? "当前" : "切换", 12, i == idx ? ACCENT : SUB, true);
+            st.setPadding(dp(10), dp(6), dp(10), dp(6));
+            st.setBackground(bgd(CARD2, LINEC));
+            st.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    idx = fi; savePrefs(); setTab(TAB_SETTINGS);
+                }
+            });
+            line.addView(st);
+
+            TextView del = tv("删除", 12, ERRC, false);
+            del.setPadding(dp(10), dp(6), 0, dp(6));
+            del.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    printers.remove(fi);
+                    if (idx >= printers.size()) idx = 0;
+                    savePrefs();
+                    if (printers.isEmpty()) { nav.setVisibility(View.GONE); showSetup(); }
+                    else setTab(TAB_SETTINGS);
+                }
+            });
+            line.addView(del);
+
+            row.addView(line);
+            addCard(row);
+        }
+
+        Button add = btn("+ 添加打印机", TXT, CARD2, LINEC);
+        add.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { addDialog(); }
+        });
+        content.addView(add);
+
+        gap(6);
+        LinearLayout stat = card();
+        stat.addView(tv("使用统计", 12, SUB, false));
+        gap(6);
+        LinearLayout sr1 = new LinearLayout(this);
+        sr1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout sr2 = new LinearLayout(this);
+        sr2.setOrientation(LinearLayout.HORIZONTAL);
+        statTime = tile(sr1, "累计打印");
+        statFil = tile(sr1, "累计用料");
+        statJobs = tile(sr2, "任务次数");
+        statLong = tile(sr2, "最长单次");
+        LinearLayout.LayoutParams srp = new LinearLayout.LayoutParams(-1, -2);
+        srp.bottomMargin = dp(6);
+        stat.addView(sr1, srp);
+        stat.addView(sr2);
+        stat.addView(tv("数据来自 Moonraker 历史库，换固件或清库会归零。", 11, SUB, false));
+        addCard(stat);
+        loadStats();
+
+        gap(6);
+        LinearLayout info = card();
+        info.addView(tv("说明", 13, SUB, false));
+        info.addView(tv("地址填网页端入口，含端口号。多台机器各填各的端口。\n摄像头地址留空时自动使用 /webcam 默认路径。", 12, SUB, false));
+        addCard(info);
+
+        gap(6);
+        LinearLayout qrCard = card();
+        TextView qrTxt = tv("支持一下作者，请我喝杯奶茶吧", 13, ACCENT, true);
+        qrTxt.setGravity(Gravity.CENTER);
+        qrCard.addView(qrTxt);
+        ImageView qv = new ImageView(this);
+        qv.setImageResource(R.drawable.qr_support);
+        qv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(dp(196), dp(196));
+        qlp.gravity = Gravity.CENTER_HORIZONTAL;
+        qlp.topMargin = dp(10);
+        qrCard.addView(qv, qlp);
+        TextView qrTip = tv("微信扫码", 11, SUB, false);
+        qrTip.setGravity(Gravity.CENTER);
+        qrTip.setPadding(0, dp(8), 0, 0);
+        qrCard.addView(qrTip);
+        addCard(qrCard);
+    }
+
+    void loadStats() {
+        final String b = base();
+        if (b == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    JSONObject t = new JSONObject(http(b + "/server/history/totals", "GET"))
+                            .getJSONObject("result").getJSONObject("job_totals");
+                    final double sec = t.optDouble("total_print_time", 0);
+                    final double fil = t.optDouble("total_filament_used", 0);
+                    final int jobs = t.optInt("total_jobs", 0);
+                    final double lng = t.optDouble("longest_print", 0);
+                    ui.post(new Runnable() {
+                        public void run() {
+                            int hh = (int) (sec / 3600), mm2 = (int) ((sec % 3600) / 60);
+                            if (statTime != null) statTime.setText(hh + " 时 " + mm2 + " 分");
+                            if (statFil != null) statFil.setText(String.format(Locale.US, "%.1f m", fil / 1000.0));
+                            if (statJobs != null) statJobs.setText(jobs + " 次");
+                            if (statLong != null) statLong.setText(hm(lng));
+                        }
+                    });
+                } catch (Exception e) { }
+            }
+        }).start();
+    }
+
+    void addDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), 0);
+        box.addView(tv("名称", 12, SUB, false));
+        final EditText n1 = input();
+        n1.setHint("客厅 Arco");
+        box.addView(n1);
+        gap(10);
+        box.addView(tv("地址", 12, SUB, false));
+        final EditText n2 = input();
+        n2.setHint("http://地址:端口");
+        n2.setText("http://");
+        box.addView(n2);
+        gap(10);
+        box.addView(tv("摄像头地址（可留空）", 12, SUB, false));
+        final EditText n3 = input();
+        n3.setHint("留空即自动");
+        box.addView(n3);
+
+        new AlertDialog.Builder(this)
+            .setTitle("添加打印机")
+            .setView(box)
+            .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    String host = normHost(n2.getText().toString());
+                    String cam = normHost(n3.getText().toString());
+                    if (host.length() == 0) { toast("地址不能为空"); return; }
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("name", n1.getText().toString().trim().length() == 0 ? "Arco" : n1.getText().toString().trim());
+                        o.put("host", host);
+                        o.put("cam", cam);
+                        printers.add(o);
+                        idx = printers.size() - 1;
+                        savePrefs();
+                    } catch (Exception e) { }
+                    nav.setVisibility(View.VISIBLE);
+                    setTab(TAB_SETTINGS);
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    // ---------- 摄像头 ----------
+    void setCamMode(boolean live) {
+        camLiveMode = live;
+        if (camLive != null) {
+            camLive.setTextColor(live ? TXT : SUB);
+            camLive.setBackground(live ? bgd(0x22E8466F, 0x80E8466F) : bgd(CARD2, LINEC));
+            camLite.setTextColor(live ? SUB : TXT);
+            camLite.setBackground(live ? bgd(CARD2, LINEC) : bgd(0x22E8466F, 0x80E8466F));
+        }
+        camStart();
+    }
+
+    void camStart() {
+        camStop();
+        if (camImg == null || base() == null) return;
+        if (camStatus != null) camStatus.setText("连接中…");
+        camRunning = true;
+        final boolean live = camLiveMode;
+        final String url = camUrl(live);
+        camThread = new Thread(new Runnable() {
+            public void run() {
+                while (camRunning) {
+                    try {
+                        if (live) streamLoop(url);
+                        else snapshotLoop(url);
+                    } catch (Exception e) { }
+                    if (!camRunning) break;
+                    postCamStatus("重连中…");
+                    try { Thread.sleep(1800); } catch (InterruptedException ie) { break; }
+                }
+            }
+        });
+        camThread.setDaemon(true);
+        camThread.start();
+    }
+
+    void camStop() {
+        camRunning = false;
+        if (camThread != null) { camThread.interrupt(); camThread = null; }
+    }
+
+    void snapshotLoop(String url) throws Exception {
+        while (camRunning) {
+            byte[] jpg = download(url);
+            if (jpg != null && jpg.length > 0) postJpeg(jpg);
+            Thread.sleep(1500);
+        }
+    }
+
+    void streamLoop(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(20000);
+        c.setRequestProperty("Accept", "multipart/x-mixed-replace,image/jpeg");
+        InputStream in = c.getInputStream();
+        byte[] buf = new byte[8192];
+        ByteArrayOutputStream frame = new ByteArrayOutputStream(16384);
+        int prev = 0;
+        long lastPost = 0;
+        while (camRunning) {
+            int n = in.read(buf);
+            if (n < 0) break;
+            for (int i = 0; i < n; i++) {
+                int v = buf[i] & 0xFF;
+                if (prev == 0xFF && v == 0xD8) {
+                    frame.reset();
+                    frame.write(0xFF);
+                    frame.write(0xD8);
+                } else if (frame.size() > 0) {
+                    frame.write(v);
+                    if (prev == 0xFF && v == 0xD9) {
+                        byte[] jpg = frame.toByteArray();
+                        frame.reset();
+                        long now = System.currentTimeMillis();
+                        if (now - lastPost >= 90) { lastPost = now; postJpeg(jpg); }
+                    }
+                }
+                prev = v;
+            }
+        }
+        in.close();
+        c.disconnect();
+    }
+
+    byte[] download(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(8000);
+        c.setRequestProperty("Cache-Control", "no-cache");
+        int code = c.getResponseCode();
+        if (code >= 400) throw new Exception("HTTP " + code);
+        InputStream in = c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] b = new byte[4096];
+        int n;
+        while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+        in.close();
+        return bo.toByteArray();
+    }
+
+    void postJpeg(final byte[] jpg) {
+        final Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+        if (bmp == null) return;
+        ui.post(new Runnable() {
+            public void run() {
+                if (camImg != null) {
+                    camImg.setImageBitmap(bmp);
+                    if (camStatus != null) camStatus.setVisibility(View.GONE);
+                }
+            }
+        });
+    }
+
+    void postCamStatus(final String s) {
+        ui.post(new Runnable() {
+            public void run() {
+                if (camStatus != null) { camStatus.setText(s); camStatus.setVisibility(View.VISIBLE); }
+            }
+        });
+    }
+
+    // ---------- 轮询 ----------
+    void startPolling() {
+        stopPolling();
+        if (base() == null) return;
+        sched = Executors.newSingleThreadScheduledExecutor();
+        sched.scheduleWithFixedDelay(new Runnable() {
+            public void run() { pollOnce(); }
+        }, 0, 2, TimeUnit.SECONDS);
+    }
+
+    void stopPolling() {
+        if (sched != null) { sched.shutdownNow(); sched = null; }
+    }
+
+    void pollOnce() {
+        if (busy) return;
+        final String b = base();
+        if (b == null) return;
+        try {
+            String json = http(b + "/printer/objects/query?print_stats&heater_bed&extruder&display_status&virtual_sdcard&gcode_move&motion_report", "GET");
+            JSONObject st = new JSONObject(json).getJSONObject("result").getJSONObject("status");
+            final JSONObject ps = st.optJSONObject("print_stats");
+            final JSONObject ex = st.optJSONObject("extruder");
+            final JSONObject hb = st.optJSONObject("heater_bed");
+            final JSONObject vs = st.optJSONObject("virtual_sdcard");
+            final JSONObject ds = st.optJSONObject("display_status");
+            final JSONObject gm = st.optJSONObject("gcode_move");
+            final JSONObject mr = st.optJSONObject("motion_report");
+            ui.post(new Runnable() {
+                public void run() { apply(ps, ex, hb, vs, ds, gm, mr); }
+            });
+        } catch (Exception e) {
+            ui.post(new Runnable() {
+                public void run() {
+                    if (fileNow != null && chip != null) fileNow.setText("连接中断，正在重试…");
+                }
+            });
+        }
+    }
+
+    void maybeLoadEstimate(final String fn) {
+        if (fn == null || fn.length() == 0) return;
+        if (fn.equals(estFile)) return;
+        estFile = fn;
+        estSec = 0;
+        final String b = base();
+        if (b == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    String enc = URLEncoder.encode(fn, "UTF-8").replace("+", "%20");
+                    JSONObject r = new JSONObject(http(b + "/server/files/metadata?filename=" + enc, "GET")).getJSONObject("result");
+                    final double est = r.optDouble("estimated_time", 0);
+                    final String filType = r.optString("filament_type", "");
+                    double sliceFlow = 0;
+                    try {
+                        String tail = httpRange(b + "/server/files/gcodes/" + enc, "bytes=-26000");
+                        java.util.regex.Matcher mt = java.util.regex.Pattern
+                                .compile("max_volumetric_speed[^0-9]*([0-9]+(?:\\.[0-9]+)?)").matcher(tail);
+                        if (mt.find()) {
+                            double v = Double.parseDouble(mt.group(1));
+                            if (v > 1 && v < 40) sliceFlow = v;
+                        }
+                    } catch (Exception e2) { }
+                    final double fs = sliceFlow;
+                    ui.post(new Runnable() {
+                        public void run() {
+                            estSec = est;
+                            sliceFil = filType;
+                            if (fs > 0) {
+                                maxFlow = Math.round(fs * 10) / 10.0;
+                                flowFromSlice = true;
+                                sp.edit().putFloat("maxFlow", (float) maxFlow).apply();
+                            } else {
+                                flowFromSlice = false;   // 切片没写上限就保持“无上限”，不套预设
+                            }
+                            refreshMatChips();
+                            refreshFlowText();
+                            refreshSliceLabel();
+                        }
+                    });
+                } catch (Exception e) { }
+            }
+        }).start();
+    }
+
+    void apply(JSONObject ps, JSONObject ex, JSONObject hb, JSONObject vs, JSONObject ds, JSONObject gm, JSONObject mr) {
+        if (ring == null || chip == null || fileNow == null || btnPause == null) return;
+        if (gm != null) {
+            speedFactor = gm.optDouble("speed_factor", 1.0);
+            if (speedTxt != null) {
+                int sp = (int) Math.round(speedFactor * 100);
+                speedTxt.setText(sp + "%");
+                speedTxt.setTextColor(sp == 100 ? TXT : ACCENT);
+            }
+        }
+        String state = ps == null ? "standby" : ps.optString("state", "standby");
+        String cn = "待机";
+        int chipBg = CARD2, chipFg = SUB, chipStroke = LINEC;
+        if ("printing".equals(state)) { cn = "打印中"; chipBg = ACCENT; chipFg = 0xFFFFFFFF; chipStroke = ACCENT; }
+        else if ("paused".equals(state)) { cn = "已暂停"; chipBg = WARN; chipFg = 0xFFFFFFFF; chipStroke = WARN; }
+        else if ("complete".equals(state)) { cn = "已完成"; chipBg = INFO; chipFg = Color.WHITE; chipStroke = INFO; }
+        else if ("error".equals(state)) { cn = "出错"; chipBg = ERRC; chipFg = Color.WHITE; chipStroke = ERRC; }
+        else if ("cancelled".equals(state)) { cn = "已取消"; }
+        chip.setText(cn);
+        chip.setTextColor(chipFg);
+        chip.setBackground(bgd(chipBg, chipStroke));
+
+        String fn = ps == null ? "" : ps.optString("filename", "");
+        fileNow.setText(fn.length() > 0 ? fn : ("standby".equals(state) ? "未在打印" : cn));
+
+        double dur = ps == null ? 0 : ps.optDouble("print_duration", 0);
+        maybeLoadEstimate(fn);
+
+        if (liveTxt != null)
+            liveTxt.setText(mr == null ? "—"
+                    : String.format(Locale.US, "%.0f mm/s", mr.optDouble("live_velocity", 0)));
+
+        // 进度优先级：切片自己的 M73 百分比 > 已打时间/切片预估 > 文件字节位置
+        double pSlice = ds == null ? 0 : ds.optDouble("progress", 0);
+        double pByte = vs == null ? 0 : vs.optDouble("progress", 0);
+        double pTime = (estSec > 0 && dur > 0) ? dur / estSec : 0;
+        double p;
+        if (pSlice > 0.02) p = pSlice;
+        else if (pTime > 0) p = pTime;
+        else p = pByte;
+        if (p < 0) p = 0;
+        if (p > 1) p = 1;
+        ring.setProgress((float) p);
+
+        elapsed.setText(hm(dur));
+        if (estSec > 0 && dur > 0) left.setText(hm(Math.max(0, estSec - dur)));
+        else left.setText(p > 0.01 ? hm(dur * (1 - p) / p) : "—");
+
+        double fil = ps == null ? 0 : ps.optDouble("filament_used", 0);
+        filament.setText(fil > 0 ? String.format(Locale.US, "%.1f m", fil / 1000.0) : "—");
+        msg.setText(cn);
+
+        if (sleepImg != null && sleepTxt != null) {
+            boolean busy = "printing".equals(state) || "paused".equals(state);
+            sleepImg.setImageResource(busy ? R.drawable.sagiri_awake : R.drawable.sagiri_sleep);
+            sleepTxt.setText(busy ? "打印机忙着，我帮主人盯着～" : "主人不在，我先睡一会儿～");
+        }
+
+        double tn = ex == null ? 0 : ex.optDouble("temperature", 0);
+        double ttn = ex == null ? 0 : ex.optDouble("target", 0);
+        double tb = hb == null ? 0 : hb.optDouble("temperature", 0);
+        double ttb = hb == null ? 0 : hb.optDouble("target", 0);
+        tNoz.setText(String.format(Locale.US, "%.0f°C", tn));
+        tgNoz.setText("目标 " + (int) ttn + "°");
+        tBed.setText(String.format(Locale.US, "%.0f°C", tb));
+        tgBed.setText("目标 " + (int) ttb + "°");
+
+        // 实时体积流量（按耗料速率换算，1.75mm 线材截面 2.405mm²）
+        if ("printing".equals(state) && ps != null) {
+            double filNow = ps.optDouble("filament_used", 0);
+            long now = System.currentTimeMillis();
+            double inst = -1;
+            if (mr != null) inst = mr.optDouble("live_extruder_velocity", -1) * 2.405;
+            if (inst >= 0) {
+                flowNow = flowNow <= 0 ? inst : flowNow * 0.65 + inst * 0.35;   // 平滑，避免采样抖动
+            } else if (lastFilTs > 0 && now > lastFilTs && filNow >= lastFil) {
+                double dt = (now - lastFilTs) / 1000.0;
+                if (dt >= 0.9) flowNow = (filNow - lastFil) / dt * 2.405;
+            }
+            lastFil = filNow;
+            lastFilTs = now;
+            refreshFlowText();
+
+            // 超过上限 5% 才介入，6 秒内不重复调整，避免来回震荡
+            if (autoFlow && maxFlow > 0 && flowNow > maxFlow * 1.05 && now - lastFlowAdjust > 6000 && speedFactor > 0.25) {
+                int target = (int) Math.max(20, Math.round(speedFactor * maxFlow / flowNow * 95));
+                int cur = (int) Math.round(speedFactor * 100);
+                if (target < cur - 3) {
+                    lastFlowAdjust = now;
+                    gcode("M220 S" + target, "流量超限 " + (int) flowNow + "mm³/s，已降到 " + target + "%");
+                }
+            }
+        } else {
+            lastFilTs = 0;
+            flowNow = 0;
+            refreshFlowText();
+        }
+
+        // 打印结束（完成/取消/报错）时自动把速度复位到 100%
+        boolean justEnded = ("complete".equals(state) || "cancelled".equals(state) || "error".equals(state))
+                && ("printing".equals(lastPrintState) || "paused".equals(lastPrintState));
+        if (justEnded) autoResetSpeed();
+        lastPrintState = state;
+
+        boolean canOp = "printing".equals(state) || "paused".equals(state);
+        btnPause.setEnabled(canOp);
+        btnStop.setEnabled(canOp);
+        btnPause.setAlpha(canOp ? 1f : 0.45f);
+        btnStop.setAlpha(canOp ? 1f : 0.45f);
+        btnPause.setText("paused".equals(state) ? "继续打印" : "暂停打印");
+    }
+
+    void autoResetSpeed() {
+        if (resettingSpeed) return;
+        final String b = base();
+        if (b == null) return;
+        resettingSpeed = true;
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    gscript(b, "M220 S100");
+                    ui.post(new Runnable() {
+                        public void run() { toast("打印结束，速度已复位 100%"); }
+                    });
+                } catch (Exception e) { }
+                finally { resettingSpeed = false; }
+            }
+        }).start();
+    }
+
+    double parseSliceFlow(String txt) {
+        if (txt == null) return 0;
+        double best = 0;
+        java.util.regex.Matcher mt = java.util.regex.Pattern
+                .compile("filament_max_volumetric_speed\\s*=\\s*[\\\"']?([0-9.,;\\s-]+)").matcher(txt);
+        while (mt.find()) {
+            String v = mt.group(1).replace(";", " ");
+            for (String piece : v.split("[,\\s]+")) {
+                if (piece.length() == 0) continue;
+                try {
+                    double d = Double.parseDouble(piece);
+                    if (d > 1 && d < 60 && (best == 0 || d < best)) best = d;
+                } catch (Exception e) { }
+            }
+        }
+        if (best > 0) return best;
+        java.util.regex.Matcher mt2 = java.util.regex.Pattern
+                .compile("max_volumetric_speed\\s*=\\s*[\\\"']?([0-9]+(?:\\.?[0-9]+)?)").matcher(txt);
+        while (mt2.find()) {
+            double d = Double.parseDouble(mt2.group(1));
+            if (d > 1 && d < 60 && (best == 0 || d < best)) best = d;
+        }
+        return best;
+    }
+
+    String matchMaterial(String t) {
+        if (t == null) return "";
+        String u = t.toUpperCase();
+        if (u.contains("PLA")) return "PLA";
+        if (u.contains("PETG") || u.contains("PET")) return "PETG";
+        if (u.contains("ABS") || u.contains("ASA")) return "ABS";
+        if (u.contains("TPU") || u.contains("FLEX")) return "TPU";
+        return "";
+    }
+
+    void refreshMatChips() {
+        String[] mats = {"PLA", "PETG", "ABS", "TPU"};
+        for (int k = 0; k < 4 && k < matChips.length; k++) {
+            if (matChips[k] == null) continue;
+            boolean on = mats[k].equals(material);
+            matChips[k].setText(mats[k] + " " + String.format(Locale.US, "%.0f", presetFlow(mats[k])));
+            matChips[k].setTextColor(on ? ACCENT : SUB);
+            matChips[k].setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+        }
+    }
+
+    void refreshSliceLabel() {
+        if (sliceTxt == null) return;
+        if (flowFromSlice) sliceTxt.setText("切片设定 " + String.format(Locale.US, "%.1f", maxFlow) + " · 已采用");
+        else if (maxFlow > 0) sliceTxt.setText("手动上限 " + String.format(Locale.US, "%.1f", maxFlow) + " mm³/s");
+        else if (sliceFil.length() > 0) sliceTxt.setText("切片材料 " + sliceFil + " · 未写上限，默认不限制");
+        else sliceTxt.setText("默认不限制；点材料或 ±0.5 才开保护");
+    }
+
+    String httpRange(String url, String range) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(6000);
+        c.setReadTimeout(10000);
+        c.setRequestProperty("Range", range);
+        int code = c.getResponseCode();
+        if (code >= 400) throw new Exception("HTTP " + code);
+        InputStream in = c.getInputStream();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+        in.close();
+        return bo.toString("UTF-8");
+    }
+
+    double presetFlow(String m) {
+        if ("PLA".equals(m)) return 15.0;
+        if ("ABS".equals(m)) return 12.0;
+        if ("TPU".equals(m)) return 6.0;
+        return 10.0;   // PETG 较黏，常规 0.4 喷嘴按 10
+    }
+
+    void refreshFlowText() {
+        if (flowTxt == null) return;
+        String now = "printing".equals(lastPrintState) || flowNow > 0
+                ? String.format(Locale.US, "%.1f", flowNow) : "—";
+        if (maxFlow <= 0) {
+            flowTxt.setText(now + " / 未设上限");
+            flowTxt.setTextColor(TXT);
+            return;
+        }
+        flowTxt.setText(now + " / " + String.format(Locale.US, "%.1f", maxFlow) + " mm³/s");
+        flowTxt.setTextColor(flowNow > maxFlow ? WARN : TXT);
+    }
+
+    void setMaxFlow(double delta) {
+        double v = maxFlow <= 0 ? 12.0 + delta : maxFlow + delta;
+        if (v < 1) v = 1;
+        if (v > 30) v = 30;
+        maxFlow = Math.round(v * 10) / 10.0;
+        sp.edit().putFloat("maxFlow", (float) maxFlow).apply();
+        refreshFlowText();
+        refreshSliceLabel();
+        toast("流量上限 " + String.format(Locale.US, "%.1f", maxFlow) + " mm³/s");
+    }
+
+    void changeSpeed(int delta) {
+        int cur = (int) Math.round(speedFactor * 100);
+        int target = cur + delta;
+        if (target < 20) target = 20;
+        if (target > 300) target = 300;
+        if (target == cur) { toast("已达" + (delta > 0 ? "上限 300%" : "下限 20%")); return; }
+        gcode("M220 S" + target, "速度 " + target + "%");
+    }
+
+    void op(final String path, final String okText) {
+        busy = true;
+        final String b = base();
+        new Thread(new Runnable() {
+            public void run() {
+                String err = null;
+                try { http(b + path, "POST"); } catch (Exception e) { err = e.getMessage(); }
+                final String ferr = err;
+                ui.post(new Runnable() {
+                    public void run() {
+                        busy = false;
+                        toast(ferr == null ? okText : ("操作失败：" + ferr));
+                        new Thread(new Runnable() { public void run() { pollOnce(); } }).start();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // path 为 "cancel" 或 "gcode:xxx"
+    void confirm(String title, String msgText, final String path, final String okText) {
+        final String p = path;
+        new AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(msgText)
+            .setPositiveButton("确定", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    if (p.startsWith("gcode:")) gcode(p.substring(6), okText);
+                    else op("/printer/print/cancel", okText);
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    // ---------- 文件 ----------
+    void loadFiles() {
+        if (fileBox == null) return;
+        fileBox.removeAllViews();
+        fileBox.addView(tv("加载中…", 12, SUB, false));
+        final String b = base();
+        if (b == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                final ArrayList<JSONObject> list = new ArrayList<JSONObject>();
+                String err = null;
+                try {
+                    JSONArray a = new JSONObject(http(b + "/server/files/list?root=gcodes", "GET")).getJSONArray("result");
+                    for (int i = 0; i < a.length(); i++) list.add(a.getJSONObject(i));
+                } catch (Exception e) { err = e.getMessage(); }
+                final String ferr = err;
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (fileBox == null) return;
+                        fileBox.removeAllViews();
+                        if (ferr != null) { fileBox.addView(tv("读取失败：" + ferr, 12, ERRC, false)); return; }
+                        java.util.Collections.sort(list, new java.util.Comparator<JSONObject>() {
+                            public int compare(JSONObject x, JSONObject y) {
+                                return Double.compare(y.optDouble("modified", 0), x.optDouble("modified", 0));
+                            }
+                        });
+                        int n = 0;
+                        for (JSONObject f : list) {
+                            if (n++ >= 20) break;
+                            final String path = f.optString("path", "");
+                            double mb = f.optDouble("size", 0) / 1048576.0;
+                            LinearLayout row = new LinearLayout(MainActivity.this);
+                            row.setOrientation(LinearLayout.HORIZONTAL);
+                            row.setGravity(Gravity.CENTER_VERTICAL);
+                            row.setPadding(0, dp(10), 0, dp(10));
+
+                            ImageView thumb = new ImageView(MainActivity.this);
+                            thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                            thumb.setBackground(bgdc(CARD2, 10, LINEC));
+                            thumb.setPadding(dp(3), dp(3), dp(3), dp(3));
+                            LinearLayout.LayoutParams thp = new LinearLayout.LayoutParams(dp(58), dp(58));
+                            thp.rightMargin = dp(11);
+                            row.addView(thumb, thp);
+
+                            LinearLayout txt = new LinearLayout(MainActivity.this);
+                            txt.setOrientation(LinearLayout.VERTICAL);
+                            TextView nm = tv(path, 13, TXT, false);
+                            nm.setSingleLine(true);
+                            nm.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                            txt.addView(nm);
+                            TextView meta = tv(String.format(Locale.US, "%.1f MB", mb), 11, SUB, false);
+                            txt.addView(meta);
+                            row.addView(txt, new LinearLayout.LayoutParams(0, -2, 1f));
+
+                            TextView go = tv("打印", 12, TXT, true);
+                            go.setPadding(dp(13), dp(7), dp(13), dp(7));
+                            go.setBackground(bgd(CARD2, LINEC));
+                            go.setOnClickListener(new View.OnClickListener() {
+                                public void onClick(View v) {
+                                    startPrint(path);
+                                }
+                            });
+                            row.addView(go);
+                            fileBox.addView(row);
+                            loadThumb(b, path, thumb, meta);
+                        }
+                        if (n == 0) fileBox.addView(tv("还没有 gcode 文件", 12, SUB, false));
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void loadThumb(final String b, final String path, final ImageView iv, final TextView meta) {
+        final String key = b + "|" + path;
+        Bitmap cached = thumbCache.get(key);
+        if (cached != null) {
+            iv.setImageBitmap(cached);
+            iv.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { showPreview(cached); }
+            });
+            return;
+        }
+        thumbPool.execute(new Runnable() {
+            public void run() {
+                try {
+                    JSONObject m = new JSONObject(http(b + "/server/files/metadata?filename=" + enc(path), "GET"))
+                            .getJSONObject("result");
+                    JSONArray ts = m.optJSONArray("thumbnails");
+                    if (ts == null || ts.length() == 0) return;
+
+                    JSONObject pick = ts.getJSONObject(0);
+                    int best = -1;
+                    for (int i = 0; i < ts.length(); i++) {
+                        JSONObject o = ts.getJSONObject(i);
+                        int w = o.optInt("width", 0);
+                        if (w > best) { best = w; pick = o; }
+                    }
+                    String rel = pick.optString("relative_path", "");
+                    if (rel.length() == 0) return;
+
+                    byte[] png = download(b + "/server/files/gcodes/" + encPath(rel));
+                    final Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
+                    if (bmp == null) return;
+                    thumbCache.put(key, bmp);
+
+                    double est = m.optDouble("estimated_time", 0);
+                    double lh = m.optDouble("layer_height", 0);
+                    final String metaText = hm(est) + (lh > 0 ? String.format(Locale.US, " · %.2fmm", lh) : "");
+                    ui.post(new Runnable() {
+                        public void run() {
+                            if (metaText.length() > 0 && !"—".equals(metaText)) {
+                                String base0 = meta.getText().toString();
+                                int dot = base0.indexOf(" MB");
+                                meta.setText(dot > 0 ? base0.substring(0, dot + 3) + " · " + metaText : metaText);
+                            }
+                            iv.setImageBitmap(bmp);
+                            iv.setOnClickListener(new View.OnClickListener() {
+                                public void onClick(View v) { showPreview(bmp); }
+                            });
+                        }
+                    });
+                } catch (Exception e) { }
+            }
+        });
+    }
+
+    void showPreview(Bitmap bmp) {
+        ImageView big = new ImageView(this);
+        big.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        big.setBackgroundColor(0xFFFFF7FA);
+        big.setImageBitmap(bmp);
+        big.setAdjustViewBounds(true);
+        new AlertDialog.Builder(this)
+                .setTitle("模型预览")
+                .setView(big)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    String encPath(String rel) {
+        StringBuilder sb = new StringBuilder();
+        String[] parts = rel.split("/");
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append('/');
+            sb.append(enc(parts[i]).replace("+", "%20"));
+        }
+        return sb.toString();
+    }
+
+    void startPrint(final String path) {
+        new AlertDialog.Builder(this)
+            .setTitle("开始打印")
+            .setMessage(path)
+            .setPositiveButton("开始", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    final String b = base();
+                    busy = true;
+                    new Thread(new Runnable() {
+                        public void run() {
+                            String err = null;
+                            try { httpPost(b + "/printer/gcode/script", "{\"script\":\"M220 S100\"}"); } catch (Exception ignore) { }
+                            try { http(b + "/printer/print/start?filename=" + enc(path), "POST"); }
+                            catch (Exception e) { err = e.getMessage(); }
+                            final String ferr = err;
+                            ui.post(new Runnable() {
+                                public void run() {
+                                    busy = false;
+                                    toast(ferr == null ? "已下发打印指令" : ("失败：" + ferr));
+                                }
+                            });
+                        }
+                    }).start();
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    // ---------- 网络 ----------
+    String http(String url, String method) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(9000);
+        c.setRequestMethod(method);
+        c.setRequestProperty("Accept", "application/json");
+        int code = c.getResponseCode();
+        InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        if (is == null) throw new Exception("HTTP " + code);
+        String s = readAll(is);
+        if (code >= 400) throw new Exception(errMsg(s, code));
+        return s;
+    }
+
+    String httpPost(String url, String json) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(9000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json");
+        byte[] body = (json == null ? "{}" : json).getBytes("UTF-8");
+        c.setFixedLengthStreamingMode(body.length);
+        OutputStream os = c.getOutputStream();
+        os.write(body);
+        os.close();
+        int code = c.getResponseCode();
+        InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        String s = is == null ? "" : readAll(is);
+        if (code >= 400) throw new Exception(errMsg(s, code));
+        return s;
+    }
+
+    String readAll(InputStream is) throws Exception {
+        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String l;
+        while ((l = br.readLine()) != null) sb.append(l);
+        br.close();
+        return sb.toString();
+    }
+
+    String errMsg(String body, int code) {
+        try {
+            JSONObject o = new JSONObject(body);
+            JSONObject e = o.optJSONObject("error");
+            if (e != null && e.has("message")) return e.optString("message");
+            if (o.has("result")) return o.optString("result");
+        } catch (Exception ignored) { }
+        return "HTTP " + code;
+    }
+
+    // ---------- 小组件 ----------
+    TextView tv(String s, float size, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setLineSpacing(dp(3), 1f);
+        return t;
+    }
+
+    TextView navItem(String s) {
+        TextView t = tv(s, 13, SUB, true);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(0, dp(9), 0, dp(4));
+        return t;
+    }
+
+    LinearLayout card() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        l.setPadding(dp(16), dp(15), dp(16), dp(16));
+        l.setBackground(bgdc(CARD, 16, LINEC));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.topMargin = dp(14);
+        l.setLayoutParams(p);
+        lastCard = l;
+        return l;
+    }
+
+    TextView tile(LinearLayout parent, String key) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(13), dp(11), dp(13), dp(11));
+        box.setBackground(bgdc(CARD2, 12, LINEC));
+        box.addView(tv(key, 11, SUB, false));
+        TextView v = tv("—", 17, TXT, true);
+        v.setPadding(0, dp(4), 0, 0);
+        box.addView(v);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
+        p.rightMargin = dp(5);
+        p.leftMargin = dp(5);
+        parent.addView(box, p);
+        return v;
+    }
+
+    LinearLayout tempTile(String label) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(12), dp(14), dp(12));
+        box.setBackground(bgdc(CARD2, 12, LINEC));
+        TextView tg = tv("目标 —", 11, SUB, false);
+        TextView num = tv("—", 21, TXT, true);
+        num.setPadding(0, dp(3), 0, 0);
+        box.addView(tg);
+        box.addView(num);
+        box.addView(tv(label, 11, SUB, false));
+        return box;
+    }
+
+    Button btn(String text, int fg, int bgColor, int stroke) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setTextColor(fg);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(bgdc(bgColor, 12, stroke));
+        b.setPadding(0, dp(12), 0, dp(12));
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setStateListAnimator(null);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.topMargin = dp(12);
+        b.setLayoutParams(p);
+        return b;
+    }
+
+    EditText input() {
+        EditText e = new EditText(this);
+        e.setSingleLine(true);
+        e.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        e.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        e.setTextColor(TXT);
+        e.setHintTextColor(0xFFB49AA4);
+        e.setBackground(bgdc(0xFFFFFFFF, 10, LINEC));
+        e.setPadding(dp(12), dp(11), dp(12), dp(11));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.topMargin = dp(6);
+        e.setLayoutParams(p);
+        return e;
+    }
+
+    GradientDrawable bgdc(int color, int radiusDp, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) d.setStroke(dp(1), strokeColor);
+        return d;
+    }
+
+    GradientDrawable bgd(int color, int strokeColor) {
+        return bgdc(color, 12, strokeColor);
+    }
+
+    void addCard(View v) {
+        lastCard = null;
+        content.addView(v);
+    }
+
+    void gap(int dpVal) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(dpVal)));
+        if (lastCard != null) lastCard.addView(v);
+        else content.addView(v);
+    }
+
+    int dp(float v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    String normHost(String h) {
+        h = h == null ? "" : h.trim();
+        if (h.length() == 0) return "";
+        if (!h.toLowerCase().startsWith("http")) h = "http://" + h;
+        while (h.endsWith("/")) h = h.substring(0, h.length() - 1);
+        return h;
+    }
+
+    String enc(String s) {
+        try { return URLEncoder.encode(s, "UTF-8"); } catch (Exception e) { return s; }
+    }
+
+    String esc(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n");
+    }
+
+    String hm(double sec) {
+        if (sec <= 0) return "—";
+        int s = (int) sec;
+        int h = s / 3600, m = s % 3600 / 60;
+        if (h > 0) return h + "h " + m + "m";
+        return m + "m";
+    }
+
+    // ---------- 床网热力图 ----------
+    class BedMeshView extends View {
+        double[][] d;
+        double vmin, vmax;
+        Paint cellPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint txtPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        BedMeshView(Context c) {
+            super(c);
+            txtPaint.setColor(0xFF2B1E24);
+            txtPaint.setTextAlign(Paint.Align.CENTER);
+            txtPaint.setFakeBoldText(true);
+        }
+
+        void setData(double[][] data) {
+            d = data;
+            vmin = Double.MAX_VALUE;
+            vmax = -Double.MAX_VALUE;
+            if (data != null) {
+                for (double[] r : data) {
+                    for (double v : r) {
+                        if (Double.isNaN(v)) continue;
+                        if (v < vmin) vmin = v;
+                        if (v > vmax) vmax = v;
+                    }
+                }
+            }
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (d == null || d.length == 0) {
+                cellPaint.setColor(0xFFE3D9DD);
+                canvas.drawRect(0, 0, getWidth(), getHeight(), cellPaint);
+                return;
+            }
+            int rows = d.length, cols = d[0].length;
+            float cw = getWidth() / (float) cols;
+            float ch = getHeight() / (float) rows;
+            float span = (float) (vmax - vmin);
+            if (span < 0.0001f) span = 0.0001f;
+
+            txtPaint.setTextSize(Math.max(dp(8), Math.min(dp(11), cw / 4.6f)));
+            float baseY = txtPaint.getTextSize() / 2.6f;
+
+            for (int r = 0; r < rows; r++) {
+                for (int c = 0; c < cols; c++) {
+                    double v = d[r][c];
+                    float x = c * cw, y = r * ch;
+                    if (Double.isNaN(v)) {
+                        cellPaint.setColor(0xFFEDE5E8);
+                        canvas.drawRect(x + dp(1), y + dp(1), x + cw - dp(1), y + ch - dp(1), cellPaint);
+                        continue;
+                    }
+                    float n = (float) ((v - vmin) / span);
+                    float hue = 210f * (1f - n);
+                    cellPaint.setColor(Color.HSVToColor(new float[]{hue, 0.62f, 0.92f}));
+                    canvas.drawRect(x + dp(1), y + dp(1), x + cw - dp(1), y + ch - dp(1), cellPaint);
+                    if (cw >= dp(32)) {
+                        paintText(canvas, String.format(Locale.US, "%.2f", v), x + cw / 2f, y + ch / 2f + baseY);
+                    }
+                }
+            }
+        }
+
+        void paintText(Canvas canvas, String t2, float cx, float cy) {
+            txtPaint.setColor(0xFF2B1E24);
+            canvas.drawText(t2, cx, cy + dp(1), txtPaint);
+            txtPaint.setColor(0xFF2B1E24);
+            canvas.drawText(t2, cx, cy, txtPaint);
+        }
+    }
+
+    // ---------- 进度环 ----------
+    class RingView extends View {
+        Paint pBg, pArc, pTxt, pSub;
+        float pct = 0f;
+
+        RingView(Context c) {
+            super(c);
+            pBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pBg.setStyle(Paint.Style.STROKE);
+            pBg.setStrokeWidth(dp(14));
+            pBg.setColor(0xFFFFE1E9);
+
+            pArc = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pArc.setStyle(Paint.Style.STROKE);
+            pArc.setStrokeWidth(dp(14));
+            pArc.setColor(ACCENT);
+            pArc.setStrokeCap(Paint.Cap.ROUND);
+
+            pTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pTxt.setColor(TXT);
+            pTxt.setTextAlign(Paint.Align.CENTER);
+            pTxt.setFakeBoldText(true);
+            pTxt.setTextSize(dp(42));
+
+            pSub = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pSub.setColor(SUB);
+            pSub.setTextAlign(Paint.Align.CENTER);
+            pSub.setTextSize(dp(11));
+        }
+
+        void setProgress(float p) {
+            pct = p;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            float cx = w / 2f, cy = h / 2f;
+            float r = Math.min(w, h) / 2f - dp(14);
+            RectF rt = new RectF(cx - r, cy - r, cx + r, cy + r);
+            canvas.drawArc(rt, 0, 360, false, pBg);
+            if (pct > 0.001f) canvas.drawArc(rt, -90, 360 * pct, false, pArc);
+            String s = Math.round(pct * 100) + "%";
+            canvas.drawText(s, cx, cy + pTxt.getTextSize() / 3f, pTxt);
+        }
+    }
+}
