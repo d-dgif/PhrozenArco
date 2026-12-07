@@ -1,0 +1,6 @@
+*.jks
+*.keystore
+*.idsig
+build/
+*.log
+tools/
