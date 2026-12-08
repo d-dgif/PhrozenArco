@@ -1906,6 +1906,27 @@ public class MainActivity extends Activity {
         addCard(keep);
 
         gap(6);
+        LinearLayout alertCard = card();
+        LinearLayout alRow = new LinearLayout(this);
+        alRow.setOrientation(LinearLayout.HORIZONTAL);
+        alRow.setGravity(Gravity.CENTER_VERTICAL);
+        alRow.addView(tv("打印完成时提醒", 13, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        final boolean doneOn = sp.getBoolean("doneAlert", true);
+        TextView doneChip = tv(doneOn ? "声音 + 震动" : "静音", 12, doneOn ? ACCENT : SUB, doneOn);
+        doneChip.setPadding(dp(10), dp(6), dp(10), dp(6));
+        doneChip.setBackground(doneOn ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+        doneChip.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                sp.edit().putBoolean("doneAlert", !doneOn).apply();
+                setTab(TAB_SETTINGS);
+            }
+        });
+        alRow.addView(doneChip);
+        alertCard.addView(alRow);
+        alertCard.addView(tv("打印完成、取消或出错时，用系统提示音与震动提醒；进度通知本身保持安静，不会一直响。", 11, SUB, false));
+        addCard(alertCard);
+
+        gap(6);
         LinearLayout stat = card();
         stat.addView(tv("使用统计", 12, SUB, false));
         gap(6);
@@ -2081,7 +2102,7 @@ public class MainActivity extends Activity {
         gap(10);
         box.addView(tv("地址（填到 /webcam/ 这一段就行）", 12, SUB, false));
         final EditText n2 = input();
-        n2.setHint("http://43.108.100.147:8808/webcam/");
+        n2.setHint("http://你的服务器IP:8808/webcam/");
         n2.setText(old == null ? "" : old.optString("url", ""));
         box.addView(n2);
         box.addView(tv("留空会自动用这台机器自己的 /webcam/。也可以填另一台机器的地址借用画面。", 11, SUB, false));
