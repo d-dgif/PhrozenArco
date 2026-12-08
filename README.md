@@ -21,7 +21,7 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 <tr><td><img src="assets/screenshots/s1.png" width="220"></td><td><img src="assets/screenshots/s2.png" width="220"></td><td><img src="assets/screenshots/s3.png" width="220"></td></tr>
 </table>
 
-介绍视频：[ARCO3D-介绍.mp4](https://aka.doubaocdn.com/s/PnxPLaDsOF)
+介绍视频：[ARCO3D-介绍.mp4](assets/ARCO3D-介绍.mp4)
 
 飞书版说明（适合直接发给别人看）：[ARCO 3D · 手机远程控制 App](https://my.feishu.cn/docx/K4tydRdCJosNqhxAT6yc7YDunL1)
 
@@ -59,7 +59,7 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 app/
 ├── AndroidManifest.xml                  # 版本号、权限、Activity 声明
 ├── build.sh                             # aapt2 → javac → d8 → 打包 → 签名
-├── src/com/arco/handy/MainActivity.java # 全部界面与逻辑，约 2200 行单文件
+├── src/com/arco/handy/MainActivity.java # 全部界面与逻辑，约 3700 行单文件
 └── res/                                 # 图标、字符串、主题图
 dist/ARCO3D-1.2.1.apk                    # 编译好的成品
 ```
@@ -70,7 +70,7 @@ dist/ARCO3D-1.2.1.apk                    # 编译好的成品
 
 ## 安装
 
-1. 下载 [`dist/ARCO3D-1.2.1.apk`](dist/ARCO3D-1.2.1.apk)（或 [CDN 直链](https://aka.doubaocdn.com/s/S27vmGW0VC)）。
+1. 下载 [`dist/ARCO3D-1.2.1.apk`](dist/ARCO3D-1.2.1.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。
 2. 手机允许「安装未知来源应用」，装完打开。
 3. 首次启动填服务器地址：`http://<你的服务器IP>:8808`（后面不要带斜杠）。
 4. 保存后回到设备页，能看到温度与进度就说明通了。
@@ -129,7 +129,7 @@ Klipper 同时提供三种进度：`virtual_sdcard.progress`（字节）、`disp
 
 - 这是个人自用项目，非普罗森官方产品，也未获得官方授权。
 - 打印机侧需要 Klipper + Moonraker（本项目在 Moonraker v0.8.0-23 上验证）。
-- frp 的 `auth.token` 请务必改成强口令，参考配置里的 `arco` 只是占位。
+- frp 的 `auth.token` 请务必改成强口令，文档里的所有示例都写作「你的强口令」占位，照抄不改等于把隧道公开。
 - 公网暴露打印机的风险自担：至少改掉默认 SSH 密码，`allow_ports` 只放你真正要用的端口。
 
 如果这个 App 帮你省了点事，结尾的赞赏码在 App 的「设置」页里。
