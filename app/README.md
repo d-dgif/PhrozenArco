@@ -21,21 +21,25 @@ dist/ARCO3D-1.2.1.apk         # 已编译好的成品
 | Android SDK | `platform-33/android.jar` + `build-tools`（aapt2、d8、zipalign、apksigner） |
 | 签名 | 需要自己的 keystore；仓库不提供 |
 
-`build.sh` 里用的是绝对路径，换机器必须改这两行：
+`build.sh` 里用的是绝对路径，换机器必须改这一行：
 
 ```bash
 SDK=/home/user/android/sdk
-KS=./arco.keystore
 ```
+
+签名密码不写在脚本里，构建前 `export KS_PASS=你的密码` 即可。
 
 ## 构建
 
 ```bash
 cd app
-# 首次编译前先生成 keystore（也可以用你自己的）
+# 签名密码从环境变量读，脚本里不硬编码
+export KS_PASS=你的密码
+
+# 首次编译前先生成 keystore（也可以用你自己的；仓库不提供 keystore）
 keytool -genkeypair -keystore arco.keystore -alias arco \
   -keyalg RSA -keysize 2048 -validity 10000 \
-  -storepass 你的密码 -keypass 你的密码 -dname "CN=ARCO 3D"
+  -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=ARCO 3D"
 
 bash build.sh
 ```
