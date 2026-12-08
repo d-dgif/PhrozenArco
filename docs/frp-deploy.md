@@ -23,7 +23,7 @@
 | 对外端口 | 8808 / 8809 / 8810 / 8811，一台打印机占一个 |
 | frp 版本 | 0.58.1 |
 
-下面命令里的 token 是 `arco`，属于弱口令。这套配置能用，但不要把这个地址和 token 发到公开场合；服务器在公网，7000 端口会被扫描器扫到。
+下面命令里的 token 全部写成「你的强口令」占位，实际执行时换成你自己的字符串（两端必须完全一致）。服务器在公网，7000 端口会被扫描器扫到，别用 `arco` 这种一眼能猜到的弱口令。
 
 ## 云服务器端部署 frps
 
@@ -106,20 +106,20 @@ ssh mks@打印机IP
 uname -m
 ```
 
-Arco 一般输出 `aarch64`，对应 arm64 包。然后下载对应架构的 frp 压缩包，**文件名必须保持原样**，安装脚本是按文件名精确查找的：
+Arco 一般输出 `aarch64`，对应 arm64 包。下面这条命令里的安装脚本会自动去 GitHub 官方 release 下 `frp_0.58.1_linux_arm64.tar.gz`；如果打印机直连 GitHub 很慢或下不动，先在电脑上下好同名文件，再传上去：
 
 ```bash
-cd ~ && curl -fsSL -o frp_0.58.1_linux_arm64.tar.gz https://aka.doubaocdn.com/s/u9TfnmfAww && ls -lh frp_0.58.1_linux_arm64.tar.gz
+scp frp_0.58.1_linux_arm64.tar.gz mks@打印机IP:~
 ```
 
-如果 `uname -m` 显示 `armv7l`，把上面的链接和文件名换成 `https://aka.doubaocdn.com/s/vnkg9CxnIA` 与 `frp_0.58.1_linux_arm.tar.gz`。
+文件名必须保持原样，脚本是按文件名精确查找的。
 
 ### 一条命令完成配置与启动
 
 下面这行给第一台用（对外端口 8808，proxy 名 arco-web-1）：
 
 ```bash
-P=8808 && N=1 && cd ~ && curl -fsSL https://aka.doubaocdn.com/s/1tCXmcuqdV -o install_frpc_arco.sh && sed -i "s|^SERVER_ADDR=.*|SERVER_ADDR=\"你的服务器IP\"|; s|^SERVER_PORT=.*|SERVER_PORT=\"7000\"|; s|^TOKEN=.*|TOKEN=\"arco\"|; s|^REMOTE_PORT=.*|REMOTE_PORT=\"$P\"|; s|^\[arco-web\]|[arco-web-$N]|" install_frpc_arco.sh && bash install_frpc_arco.sh
+P=8808 && N=1 && cd ~ && curl -fsSL https://raw.githubusercontent.com/d-dgif/PhrozenArco/main/scripts/install_frpc_arco.sh -o install_frpc_arco.sh && sed -i "s|^SERVER_ADDR=.*|SERVER_ADDR=\"你的服务器IP\"|; s|^SERVER_PORT=.*|SERVER_PORT=\"7000\"|; s|^TOKEN=.*|TOKEN=\"你的强口令\"|; s|^REMOTE_PORT=.*|REMOTE_PORT=\"$P\"|; s|^\[arco-web\]|[arco-web-$N]|" install_frpc_arco.sh && bash install_frpc_arco.sh
 ```
 
 脚本做四件事：装到 `~/frp`、自动探测本机网页端口（8808 / 80 / 4408 依次试）、尝试注册 systemd、失败时改用 crontab `@reboot` 兜底。所以非 root 用户也能跑。
@@ -170,7 +170,7 @@ client login info: [arco-web-1] login to server successstart proxy success: [arc
 每台机器都要单独 SSH 进去，只改命令开头两个数字，后面完全不动：
 
 ```bash
-P=8809 && N=2 && cd ~ && curl -fsSL -o frp_0.58.1_linux_arm64.tar.gz https://aka.doubaocdn.com/s/u9TfnmfAww && curl -fsSL https://aka.doubaocdn.com/s/1tCXmcuqdV -o install_frpc_arco.sh && sed -i "s|^SERVER_ADDR=.*|SERVER_ADDR=\"你的服务器IP\"|; s|^SERVER_PORT=.*|SERVER_PORT=\"7000\"|; s|^TOKEN=.*|TOKEN=\"arco\"|; s|^REMOTE_PORT=.*|REMOTE_PORT=\"$P\"|; s|^\[arco-web\]|[arco-web-$N]|" install_frpc_arco.sh && bash install_frpc_arco.sh
+P=8809 && N=2 && cd ~ && curl -fsSL https://raw.githubusercontent.com/d-dgif/PhrozenArco/main/scripts/install_frpc_arco.sh -o install_frpc_arco.sh && sed -i "s|^SERVER_ADDR=.*|SERVER_ADDR=\"你的服务器IP\"|; s|^SERVER_PORT=.*|SERVER_PORT=\"7000\"|; s|^TOKEN=.*|TOKEN=\"你的强口令\"|; s|^REMOTE_PORT=.*|REMOTE_PORT=\"$P\"|; s|^\[arco-web\]|[arco-web-$N]|" install_frpc_arco.sh && bash install_frpc_arco.sh
 ```
 
 第三台把 `P=8809 && N=2` 换成 `P=8810 && N=3`，第四台换成 `P=8811 && N=4`。
@@ -199,7 +199,7 @@ ss -lntp | grep -E '880[89]|881[01]'
 | --- | --- |
 | frpc 进程不存在 | 手动前台跑一次看报错：`~/frp/frpc -c ~/frp/frpc.ini` |
 | login to server failed: i/o deadline reached | 控制台防火墙没放行 7000，回第 2 节补规则 |
-| token in login does not match | 两端 token 不一致，确认都是 `arco` |
+| token in login does not match | 两端 token 不一致，确认 frps 与 frpc 里填的是同一个强口令 |
 | port already used | 对外端口被别的机器占了，换一个编号 |
 | 网页一片空白或一直 connecting | 网页出来了但 WebSocket 不通，先确认直连内网是否正常，再查 Arco 的 nginx 是否代理了 WebSocket |
 | 能打开但提示 403 | 在 Arco 的 moonraker.conf 的 `[authorization]` 下加 `cors_domains: *://你的服务器IP:*`，然后 `sudo systemctl restart moonraker` |
