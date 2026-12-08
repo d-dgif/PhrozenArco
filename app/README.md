@@ -10,7 +10,7 @@ app/
 ├── build.sh                  # 编译脚本
 ├── src/com/arco/handy/MainActivity.java   # 全部界面与逻辑（单文件）
 └── res/                      # 图标、字符串、主题图
-dist/ARCO3D-1.1.apk           # 已编译好的成品
+dist/ARCO3D-1.2.1.apk         # 已编译好的成品
 ```
 
 ## 依赖
@@ -47,7 +47,7 @@ bash build.sh
 - **keystore 不能换**：签名不同，系统会拒绝覆盖安装，必须卸载重装。
 - **versionCode 必须递增**：`AndroidManifest.xml` 里的 `versionCode` 和 `build.sh` 里的参数要同时改，只改一处会导致装不上或版本号对不上。
 
-当前是 `versionCode 44 / versionName 1.1`。
+当前是 `versionCode 46 / versionName 1.2.1`。
 
 ## 常见编译错误
 
