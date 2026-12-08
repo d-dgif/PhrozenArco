@@ -19,7 +19,7 @@
 | 云服务器 IP | 你的服务器IP |
 | 服务器规格 | 阿里云轻量 韩国（首尔），2 核 2G，Ubuntu 24.04，1 个固定 IPv4 |
 | frps 监听端口 | 7000（仅 frpc 连接用，不对人开放） |
-| 鉴权 | auth.method = token，auth.token = arco |
+| 鉴权 | auth.method = token，auth.token = 改成你自己的强口令 |
 | 对外端口 | 8808 / 8809 / 8810 / 8811，一台打印机占一个 |
 | frp 版本 | 0.58.1 |
 
@@ -54,13 +54,13 @@ cd /opt/frp && tar -xzf frp.tar.gz --strip-components=1 frp_0.58.1_linux_amd64/f
 frps.ini 只有五行。用 printf 逐行写入，避免多行命令在粘贴时被吃掉换行：
 
 ```bash
-printf -v C '%s\n' '[common]' 'bind_port = 7000' 'allow_ports = 8808,8809,8810,8811' 'auth.method = token' 'auth.token = arco' && echo "$C" > /opt/frp/frps.ini && cat /opt/frp/frps.ini
+printf -v C '%s\n' '[common]' 'bind_port = 7000' 'allow_ports = 8808,8809,8810,8811' 'auth.method = token' 'auth.token = 改成你自己的强口令' && echo "$C" > /opt/frp/frps.ini && cat /opt/frp/frps.ini
 ```
 
 回显应该是这五行：
 
 ```
-[common]bind_port = 7000allow_ports = 8808,8809,8810,8811auth.method = tokenauth.token = arco
+[common]bind_port = 7000allow_ports = 8808,8809,8810,8811auth.method = tokenauth.token = 改成你自己的强口令
 ```
 
 其中 `allow_ports` 决定 frpc 最多能把哪些端口映射出去。四台打印机就写四个，不要图省事写成 `*`。
@@ -133,7 +133,7 @@ cat ~/frp/frpc.ini
 内容应该是这样，其中 `local_port` 是脚本探测的结果，可能是 8808 也可能是 80，两种情况都正常：
 
 ```
-[common]server_addr = 你的服务器IPserver_port = 7000auth.method = tokenauth.token = arcologin_fail_exit = false[arco-web-1]type = tcplocal_ip = 127.0.0.1local_port = 8808remote_port = 8808
+[common]server_addr = 你的服务器IPserver_port = 7000auth.method = tokenauth.token = 改成你自己的强口令login_fail_exit = false[arco-web-1]type = tcplocal_ip = 127.0.0.1local_port = 8808remote_port = 8808
 ```
 
 确认进程在跑：
