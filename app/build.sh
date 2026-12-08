@@ -50,15 +50,17 @@ PY
 
 $BT/zipalign -f 4 $OUT/unaligned.apk $OUT/aligned.apk
 
+: "${KS_PASS:?请先 export KS_PASS=你的 keystore 密码}"
+
 if [ ! -f arco.keystore ]; then
   $JDK/bin/keytool -genkeypair -keystore arco.keystore -alias arco \
     -keyalg RSA -keysize 2048 -validity 12000 \
-    -storepass arco1234 -keypass arco1234 \
+    -storepass "$KS_PASS" -keypass "$KS_PASS" \
     -dname "CN=Arco Handy, OU=DIY, O=Arco, L=Local, C=CN"
 fi
 
 $JDK/bin/java -jar $BT/lib/apksigner.jar sign \
-  --ks arco.keystore --ks-pass pass:arco1234 --key-pass pass:arco1234 \
+  --ks arco.keystore --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --out ARCO3D-1.2.1.apk $OUT/aligned.apk
 
 $JDK/bin/java -jar $BT/lib/apksigner.jar verify --print-certs ARCO3D-1.2.1.apk | head -6
