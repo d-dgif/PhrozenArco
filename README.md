@@ -2,7 +2,7 @@
 
 > 普罗森 Arco 的原生安卓远程控制 App。用一台便宜的云服务器做 frp 反向隧道，手机在任何地方都能看进度、看摄像头、点动、换料、调 Z 偏移。
 
-**包名** `com.arco.handy` ｜ **版本** 1.0（versionCode 32）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
+**包名** `com.arco.handy` ｜ **版本** 1.1 正式版（versionCode 44）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
 
 不是 WebView 套壳，也不是把 Fluidd 塞进网页壳里：界面、状态环、床网热力图、进退料流程全部是原生实现，直接走 Moonraker 的 HTTP API。
 
@@ -43,7 +43,12 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 | Z 偏移 | `SET_GCODE_OFFSET Z_ADJUST`，0.005 / 0.01 / 0.025 / 0.05 四档，首层实时微调 |
 | 文件 | 列表带切片缩略图，直接点开始打印 |
 | 使用统计 | 累计打印时长、耗材总长、任务数、最长单次 |
-| 多机切换 | 保存多台打印机的地址，一键切换 |
+| 多机切换 | 保存多台打印机的地址，一键切换；每台独立进度通知，点通知直达对应机器 |
+| 床网坐标 | 热力图带 mm 刻度与前后左右方位标，方向不再反 |
+| G-code 预览 | 整份 gcode 按 Z 分层渲染，等轴视图可拖动旋转，可跟随打印进度高亮当前层 |
+| 通知进度 | 通知栏常驻进度条（百分比 / 剩余时间），后台靠前台服务 + 唤醒锁 + 闹钟 + JobScheduler 保活 |
+| 灯光 | 一键开关机箱灯，自动识别 `TOGGLE_LIGHT` 宏或 `output_pin` / `neopixel` |
+| 摄像头管理 | 每台机器可增删多路摄像头地址，连不上可一键重启 `crowsnest`，连续失败 3 次自动重启 |
 
 ---
 
@@ -56,7 +61,7 @@ app/
 ├── build.sh                             # aapt2 → javac → d8 → 打包 → 签名
 ├── src/com/arco/handy/MainActivity.java # 全部界面与逻辑，约 2200 行单文件
 └── res/                                 # 图标、字符串、主题图
-dist/ARCO3D-1.0.apk                      # 编译好的成品
+dist/ARCO3D-1.1.apk                      # 编译好的成品
 ```
 
 单个 Activity 承载 5 个页面（设备 / 控制 / 调平 / 设置 / 打印详情），UI 全部用代码构建，没有 XML 布局，因此改动界面就是改 `MainActivity.java` 里的 `buildXxxCard()` 之类的方法。
@@ -65,7 +70,7 @@ dist/ARCO3D-1.0.apk                      # 编译好的成品
 
 ## 安装
 
-1. 下载 [`dist/ARCO3D-1.0.apk`](dist/ARCO3D-1.0.apk)（或 [CDN 直链](https://aka.doubaocdn.com/s/3V3IHQtxWe)）。
+1. 下载 [`dist/ARCO3D-1.1.apk`](dist/ARCO3D-1.1.apk)（或 [CDN 直链](https://aka.doubaocdn.com/s/wOmAgircmZ)）。
 2. 手机允许「安装未知来源应用」，装完打开。
 3. 首次启动填服务器地址：`http://<你的服务器IP>:8808`（后面不要带斜杠）。
 4. 保存后回到设备页，能看到温度与进度就说明通了。
@@ -116,7 +121,7 @@ Klipper 同时提供三种进度：`virtual_sdcard.progress`（字节）、`disp
 默认关。只有你点开开关，或者点材料牌 / ±0.5 调整时才进入保护逻辑。
 
 **摄像头黑的？**
-确认 `webcamd` 在跑，且地址带斜杠：`/webcam/?action=stream`。不带斜杠会 301 到 HTTPS，Android 侧直接失败。
+先看设备页摄像头卡片底部的「重启摄像头服务」，点一下会自动重启那台机器的 `crowsnest`；连续 3 次连不上 App 也会自己重启一次。地址记得带斜杠：`/webcam/?action=stream`，不带斜杠会 301 到 HTTPS，Android 侧直接失败。
 
 ---
 

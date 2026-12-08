@@ -2,17 +2,21 @@ package com.arco.handy;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -22,14 +26,17 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -118,6 +125,17 @@ public class MainActivity extends Activity {
     boolean autoFlow = false;
     TextView flowAutoChip;
     ImageView hdAvatar, sleepImg;
+    // ---------- 灯光 ----------
+    LinearLayout lightBox;
+    ArrayList<Light> lights = new ArrayList<Light>();
+
+    // ---------- G-code 预览 ----------
+    PreviewView pvView;
+    SeekBar layerSeek;
+    TextView layerTxt, pvStatus, followChip;
+    GPreview gpPreview;
+    boolean followLayer = false;
+    ScheduledExecutorService pvSched;
     TextView sleepTxt, statTime, statFil, statJobs, statLong;
     LinearLayout sleepCard;
     TextView zOffTxt;
@@ -144,6 +162,11 @@ public class MainActivity extends Activity {
     volatile boolean camRunning = false;
     volatile boolean camLiveMode = false;
     Thread camThread;
+    int camSession = 0;
+    int camFail = 0;
+    long camAutoAt = 0;
+    javax.net.ssl.HttpsURLConnection camTlsConn;
+    java.net.HttpURLConnection camConn;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -155,6 +178,15 @@ public class MainActivity extends Activity {
         } catch (Exception e) { }
         sp = getSharedPreferences("arco", MODE_PRIVATE);
         loadPrefs();
+
+        try { PrintService.makeChannel(this); } catch (Exception e) { }
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1001);
+            } catch (Exception e) { }
+        }
 
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -198,14 +230,38 @@ public class MainActivity extends Activity {
             public void onClick(View v) { setTab(TAB_SETTINGS); }
         });
 
+        openFromNotification(getIntent());
+
         if (printers.isEmpty()) { nav.setVisibility(View.GONE); showSetup(); }
         else setTab(TAB_DEVICE);
     }
 
     @Override
+    protected void onNewIntent(Intent it) {
+        super.onNewIntent(it);
+        setIntent(it);
+        openFromNotification(it);
+    }
+
+    void openFromNotification(Intent it) {
+        if (it == null) return;
+        String h = it.getStringExtra("host");
+        if (h == null || h.length() == 0) return;
+        it.removeExtra("host");
+        for (int i = 0; i < printers.size(); i++) {
+            if (h.equals(printers.get(i).optString("host", ""))) {
+                idx = i;
+                savePrefs();
+                setTab(TAB_DEVICE);
+                return;
+            }
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
-        if (!printers.isEmpty() && tab == TAB_DEVICE) { startPolling(); camStart(); }
+        if (!printers.isEmpty() && tab == TAB_DEVICE) { startPolling(); camStart(); startPrintNotify(); }
     }
 
     @Override
@@ -213,6 +269,7 @@ public class MainActivity extends Activity {
         super.onPause();
         stopPolling();
         camStop();
+        stopPreviewFollow();
     }
 
     // ---------- 偏好 ----------
@@ -241,17 +298,70 @@ public class MainActivity extends Activity {
         return o == null ? null : o.optString("host", "");
     }
 
-    String camUrl(boolean live) {
-        JSONObject o = cur();
-        if (o == null) return null;
-        String custom = o.optString("cam", "");
-        String b = o.optString("host", "");
-        if (custom.length() > 0) {
-            String u = custom;
-            if (!u.toLowerCase().startsWith("http")) u = "http://" + u;
-            return u;
+    // ---------- 摄像头数据 ----------
+    JSONArray camsOf(JSONObject p) {
+        if (p == null) return new JSONArray();
+        JSONArray a = p.optJSONArray("cams");
+        if (a != null) return a;
+        a = new JSONArray();
+        try {
+            String legacy = p.optString("cam", "");
+            String b = p.optString("host", "");
+            JSONObject o = new JSONObject();
+            if (legacy.length() > 0) {
+                o.put("name", "摄像头");
+                o.put("url", normCam(legacy));
+                a.put(o);
+            } else if (b.length() > 0) {
+                o.put("name", "机内摄像头");
+                o.put("url", b + "/webcam/");
+                a.put(o);
+            }
+        } catch (Exception e) { }
+        try { p.put("cams", a); } catch (Exception e) { }
+        return a;
+    }
+
+    int camIdxOf(JSONObject p) {
+        if (p == null) return 0;
+        int i = p.optInt("camIdx", 0);
+        JSONArray a = camsOf(p);
+        if (i < 0 || i >= a.length()) return 0;
+        return i;
+    }
+
+    JSONObject curCam() {
+        JSONObject p = cur();
+        if (p == null) return null;
+        JSONArray a = camsOf(p);
+        if (a.length() == 0) return null;
+        return a.optJSONObject(camIdxOf(p));
+    }
+
+    /** 统一成 “基址”，如 http://ip:8808/webcam/ —— 后面直接拼 ?action=stream */
+    String normCam(String u) {
+        if (u == null) return "";
+        u = u.trim();
+        if (u.length() == 0) return "";
+        if (!u.toLowerCase().startsWith("http")) u = "http://" + u;
+        int q = u.indexOf('?');
+        if (q > 0) u = u.substring(0, q);
+        int sp = u.indexOf("://");
+        int slash = sp > 0 ? u.indexOf('/', sp + 3) : -1;
+        if (slash > 0) {
+            if (!u.endsWith("/")) u = u + "/";
+        } else {
+            u = u + "/webcam/";
         }
-        return b + (live ? "/webcam/?action=stream" : "/webcam/?action=snapshot");
+        return u;
+    }
+
+    String camUrl(boolean live) {
+        JSONObject c = curCam();
+        if (c == null) return null;
+        String base = c.optString("url", "");
+        if (base.length() == 0) return null;
+        return base + (live ? "?action=stream" : "?action=snapshot");
     }
 
     // ---------- 页签 ----------
@@ -260,6 +370,12 @@ public class MainActivity extends Activity {
         stopPolling();
         camStop();
         stopMesh();
+        stopPreviewFollow();
+        pvView = null;
+        layerSeek = null;
+        layerTxt = null;
+        pvStatus = null;
+        followChip = null;
         content.removeAllViews();
         lastCard = null;
         chip = null;
@@ -564,8 +680,51 @@ public class MainActivity extends Activity {
             }
         });
         ch.addView(camFlipBtn);
+
+        TextView camAddBtn = tv("＋", 13, ACCENT, true);
+        camAddBtn.setPadding(dp(10), dp(3), dp(6), dp(3));
+        camAddBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { camDialog(-1); }
+        });
+        LinearLayout.LayoutParams cal = new LinearLayout.LayoutParams(-2, -2);
+        cal.leftMargin = dp(4);
+        ch.addView(camAddBtn, cal);
         c2.addView(ch);
-        gap(10);
+        gap(8);
+
+        // 摄像头切换 chips：点切换，长按编辑/删除
+        final JSONArray cams = camsOf(cur());
+        final int curCi = camIdxOf(cur());
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        for (int i = 0; i < cams.length(); i++) {
+            final int fi = i;
+            JSONObject co = cams.optJSONObject(i);
+            String nm = co == null ? ("摄像头" + (i + 1)) : co.optString("name", "摄像头" + (i + 1));
+            TextView ct = tv(nm, 12, i == curCi ? ACCENT : SUB, i == curCi);
+            ct.setPadding(dp(10), dp(5), dp(10), dp(5));
+            ct.setBackground(i == curCi ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+            ct.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    try { cur().put("camIdx", fi); savePrefs(); } catch (Exception e) { }
+                    setTab(TAB_DEVICE);
+                }
+            });
+            ct.setOnLongClickListener(new View.OnLongClickListener() {
+                public boolean onLongClick(View v) { camDialog(fi); return true; }
+            });
+            LinearLayout.LayoutParams cpl = new LinearLayout.LayoutParams(-2, -2);
+            cpl.rightMargin = dp(6);
+            chipRow.addView(ct, cpl);
+        }
+        if (cams.length() > 0) {
+            HorizontalScrollView hs = new HorizontalScrollView(this);
+            hs.setHorizontalScrollBarEnabled(false);
+            hs.addView(chipRow);
+            c2.addView(hs);
+            gap(8);
+        }
 
         FrameLayout frame = new FrameLayout(this);
         frame.setBackground(bgdc(0xFF000000, 12, LINEC));
@@ -578,6 +737,19 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         frame.addView(camStatus, fp);
         c2.addView(frame, new LinearLayout.LayoutParams(-1, dp(200)));
+
+        LinearLayout camFoot = new LinearLayout(this);
+        camFoot.setOrientation(LinearLayout.HORIZONTAL);
+        camFoot.setGravity(Gravity.CENTER_VERTICAL);
+        camFoot.setPadding(0, dp(8), 0, 0);
+        camFoot.addView(tv("不出图？", 11, SUB, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView rstCam = tv("重启摄像头服务", 12, ACCENT, true);
+        rstCam.setPadding(dp(8), dp(4), 0, dp(4));
+        rstCam.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { confirmRestartCam(); }
+        });
+        camFoot.addView(rstCam);
+        c2.addView(camFoot);
         addCard(c2);
 
         camLive.setOnClickListener(new View.OnClickListener() {
@@ -640,6 +812,16 @@ public class MainActivity extends Activity {
             }
         });
         addCard(c3);
+
+        // 灯光
+        LinearLayout cL = card();
+        cL.addView(tv("灯光", 13, SUB, false));
+        gap(8);
+        lightBox = new LinearLayout(this);
+        lightBox.setOrientation(LinearLayout.VERTICAL);
+        cL.addView(lightBox);
+        addCard(cL);
+        loadLights();
 
         // 文件
         LinearLayout c4 = card();
@@ -1342,7 +1524,8 @@ public class MainActivity extends Activity {
 
         meshView = new BedMeshView(this);
         c2.addView(meshView, new LinearLayout.LayoutParams(-1, dp(300)));
-        c2.addView(tv("蓝＝低、绿＝接近基准、红＝高；格内数字是探测点的实际高度（mm）。", 11, SUB, false));
+        c2.addView(tv("蓝＝低、绿＝接近基准、红＝高；格内数字是探测点实际高度（mm）。", 11, SUB, false));
+        c2.addView(tv("方位：屏幕下方＝机身前方（Y 小），上方＝后方（Y 大）；左＝X 小，右＝X 大。坐标轴刻度单位 mm。", 11, SUB, false));
         addCard(c2);
 
         startMesh();
@@ -1388,13 +1571,27 @@ public class MainActivity extends Activity {
                         if (data == null) {
                             meshInfo.setText("还没有床网数据，先点上面的「开始自动调平」");
                             meshRange.setText("—");
-                            meshView.setData(null);
+                            meshView.setData(null, Double.NaN, Double.NaN, Double.NaN, Double.NaN);
                             return;
                         }
                         int rows = data.length, cols = data[0].length;
                         String prof = fbm.optString("profile_name", "");
+                        JSONArray mnA = fbm.optJSONArray("mesh_min");
+                        JSONArray mxA = fbm.optJSONArray("mesh_max");
+                        double gx0 = Double.NaN, gx1 = Double.NaN, gy0 = Double.NaN, gy1 = Double.NaN;
+                        if (mnA != null && mnA.length() >= 2 && mxA != null && mxA.length() >= 2) {
+                            gx0 = mnA.optDouble(0, Double.NaN);
+                            gy0 = mnA.optDouble(1, Double.NaN);
+                            gx1 = mxA.optDouble(0, Double.NaN);
+                            gy1 = mxA.optDouble(1, Double.NaN);
+                        }
+                        boolean geo = !Double.isNaN(gx0) && !Double.isNaN(gx1)
+                                && !Double.isNaN(gy0) && !Double.isNaN(gy1);
                         meshInfo.setText("探测阵列 " + cols + " × " + rows
-                                + (prof.length() > 0 ? "　·　已启用 profile：" + prof : ""));
+                                + (geo ? String.format(Locale.US, "　·　X %.0f–%.0f mm / Y %.0f–%.0f mm",
+                                        gx0, gx1, gy0, gy1) : "")
+                                + (prof.length() > 0 ? "　·　profile：" + prof : ""));
+                        final double fgx0 = gx0, fgx1 = gx1, fgy0 = gy0, fgy1 = gy1;
 
                         double mn = Double.MAX_VALUE, mx = -Double.MAX_VALUE;
                         for (double[] row : data) {
@@ -1406,12 +1603,12 @@ public class MainActivity extends Activity {
                         }
                         if (mx == -Double.MAX_VALUE) {
                             meshRange.setText("数据无效");
-                            meshView.setData(null);
+                            meshView.setData(null, Double.NaN, Double.NaN, Double.NaN, Double.NaN);
                             return;
                         }
                         meshRange.setText(String.format(Locale.US,
                                 "最低 %.3f mm　·　最高 %.3f mm　·　极差 %.3f mm", mn, mx, mx - mn));
-                        meshView.setData(data);
+                        meshView.setData(data, fgx0, fgx1, fgy0, fgy1);
                     }
                 });
             }
@@ -1436,6 +1633,201 @@ public class MainActivity extends Activity {
             }
         }
         return d;
+    }
+
+
+    // ---------- G-code 预览页 ----------
+    void previewPage(final String path) {
+        stopPreviewFollow();
+        gpPreview = null;
+        content.removeAllViews();
+        lastCard = null;
+        tab = TAB_DEVICE;
+        if (navD != null) {
+            navD.setTextColor(ACCENT);
+            navC.setTextColor(SUB);
+            navL.setTextColor(SUB);
+            navS.setTextColor(SUB);
+        }
+
+        LinearLayout hd = new LinearLayout(this);
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = tv("‹ 设备", 14, SUB, false);
+        back.setPadding(0, dp(4), dp(12), dp(4));
+        back.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setTab(TAB_DEVICE); }
+        });
+        hd.addView(back);
+        hd.addView(tv("G-code 预览", 18, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        content.addView(hd);
+        gap(10);
+
+        LinearLayout c = card();
+        TextView fn = tv(path, 12, SUB, false);
+        fn.setSingleLine(true);
+        fn.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        c.addView(fn);
+        pvStatus = tv("准备中…", 11, SUB, false);
+        pvStatus.setPadding(0, dp(6), 0, 0);
+        c.addView(pvStatus);
+        gap(8);
+
+        pvView = new PreviewView(this);
+        pvView.setBackground(bgdc(0xFFFFF7FA, 12, LINEC));
+        pvView.setClipToOutline(true);
+        c.addView(pvView, new LinearLayout.LayoutParams(-1, dp(400)));
+        gap(10);
+
+        layerTxt = tv("第 0 / 0 层", 13, TXT, true);
+        c.addView(layerTxt);
+        layerSeek = new SeekBar(this);
+        layerSeek.setMax(0);
+        c.addView(layerSeek, new LinearLayout.LayoutParams(-1, dp(42)));
+        layerSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int p2, boolean fromUser) {
+                if (!fromUser || pvView == null) return;
+                pvView.setUpTo(p2);
+                updateLayerText();
+            }
+            public void onStartTrackingTouch(SeekBar sb) { }
+            public void onStopTrackingTouch(SeekBar sb) {
+                if (followLayer) setFollow(false);
+            }
+        });
+
+        LinearLayout fRow = new LinearLayout(this);
+        fRow.setOrientation(LinearLayout.HORIZONTAL);
+        fRow.setGravity(Gravity.CENTER_VERTICAL);
+        fRow.setPadding(0, dp(6), 0, 0);
+        fRow.addView(tv("跟随打印进度", 12, SUB, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        followChip = tv(followLayer ? "开" : "关", 12, followLayer ? ACCENT : SUB, true);
+        followChip.setGravity(Gravity.CENTER);
+        followChip.setPadding(dp(16), dp(7), dp(16), dp(7));
+        followChip.setBackground(followLayer ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+        followChip.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { setFollow(!followLayer); }
+        });
+        fRow.addView(followChip);
+        c.addView(fRow);
+
+        c.addView(tv("等轴投影：左右拖动画面可旋转。灰线是当前层以下的路径，粉色是当前层；拖动滑块换层。", 11, SUB, false));
+        addCard(c);
+
+        loadPreview(path);
+    }
+
+    void loadPreview(final String path) {
+        final String b = base();
+        if (b == null) return;
+        pvStatus.setText("下载并解析中…");
+        new Thread(new Runnable() {
+            public void run() {
+                GPreview g = null;
+                String err = null;
+                try {
+                    String txt = httpText(b + "/server/files/gcodes/" + enc(path));
+                    g = parseGcode(txt);
+                } catch (Exception e) { err = e.getMessage(); }
+                final GPreview fg = g;
+                final String fe = err;
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (pvStatus == null || pvView == null) return;
+                        if (fe != null) { pvStatus.setText("读取失败：" + fe); return; }
+                        if (fg == null || fg.layers.isEmpty()) {
+                            pvStatus.setText("这个文件里没有挤出路径（可能还没切片）");
+                            return;
+                        }
+                        gpPreview = fg;
+                        pvView.setPreview(fg);
+                        layerSeek.setMax(fg.layers.size() - 1);
+                        layerSeek.setProgress(0);
+                        pvView.setUpTo(0);
+                        updateLayerText();
+                        pvStatus.setText("共 " + fg.layers.size() + " 层　·　" + fg.segCount + " 段路径");
+                        if (followLayer) startPreviewFollow();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void updateLayerText() {
+        if (gpPreview == null || layerTxt == null || pvView == null) return;
+        int L = gpPreview.layers.size();
+        int i = Math.min(pvView.upTo, L - 1);
+        layerTxt.setText("第 " + (i + 1) + " / " + L + " 层　·　Z "
+                + String.format(Locale.US, "%.2f", gpPreview.layers.get(i).z) + " mm");
+    }
+
+    void setFollow(boolean on) {
+        followLayer = on;
+        if (followChip != null) {
+            followChip.setText(on ? "开" : "关");
+            followChip.setTextColor(on ? ACCENT : SUB);
+            followChip.setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+        }
+        if (on) startPreviewFollow();
+        else stopPreviewFollow();
+    }
+
+    void startPreviewFollow() {
+        stopPreviewFollow();
+        if (base() == null) return;
+        pvSched = Executors.newSingleThreadScheduledExecutor();
+        pvSched.scheduleWithFixedDelay(new Runnable() {
+            public void run() { fetchPreviewProgress(); }
+        }, 0, 2, TimeUnit.SECONDS);
+    }
+
+    void stopPreviewFollow() {
+        if (pvSched != null) { pvSched.shutdownNow(); pvSched = null; }
+    }
+
+    void fetchPreviewProgress() {
+        final String b = base();
+        if (b == null) return;
+        try {
+            JSONObject st = new JSONObject(http(b
+                    + "/printer/objects/query?virtual_sdcard&print_stats&display_status", "GET"))
+                    .getJSONObject("result").getJSONObject("status");
+            double p2 = st.has("display_status") ? st.getJSONObject("display_status").optDouble("progress", 0) : 0;
+            if (p2 <= 0.02 && st.has("virtual_sdcard")) {
+                p2 = st.getJSONObject("virtual_sdcard").optDouble("progress", 0);
+            }
+            final double fp = p2 < 0 ? 0 : (p2 > 1 ? 1 : p2);
+            ui.post(new Runnable() {
+                public void run() {
+                    if (!followLayer || gpPreview == null || layerSeek == null || pvView == null) return;
+                    int L = gpPreview.layers.size();
+                    int li = (int) Math.round(fp * (L - 1));
+                    if (li < 0) li = 0;
+                    if (li > L - 1) li = L - 1;
+                    layerSeek.setProgress(li);
+                    pvView.setUpTo(li);
+                    updateLayerText();
+                    if (pvStatus != null)
+                        pvStatus.setText("共 " + L + " 层　·　已打印到第 " + (li + 1)
+                                + " 层（" + Math.round(fp * 100) + "%）");
+                }
+            });
+        } catch (Exception ignore) { }
+    }
+
+    String httpText(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(8000);
+        c.setReadTimeout(40000);
+        c.setRequestProperty("Accept", "*/*");
+        int code = c.getResponseCode();
+        if (code >= 400) throw new Exception("HTTP " + code);
+        BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String l;
+        while ((l = br.readLine()) != null) sb.append(l).append('\n');
+        br.close();
+        return sb.toString();
     }
 
     // ---------- 设置页 ----------
@@ -1494,6 +1886,24 @@ public class MainActivity extends Activity {
             public void onClick(View v) { addDialog(); }
         });
         content.addView(add);
+
+        gap(6);
+        LinearLayout keep = card();
+        keep.addView(tv("后台保活（通知进度不掉线）", 13, SUB, false));
+        keep.addView(tv(aliveStatus(), 12, batteryIgnored() ? SUB : WARN, false));
+        keep.addView(tv("已内置：前台服务 + 唤醒锁 + 15 分钟闹钟 + 系统定时任务 + 开机自启。"
+                + "系统层面还需要放行电池优化，否则后台会被冻结。", 11, SUB, false));
+        Button k1 = btn("放行电池优化", TXT, CARD2, LINEC);
+        k1.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { askBattery(); }
+        });
+        keep.addView(k1);
+        Button k2 = btn("MIUI 自启动 / 后台联网", TXT, CARD2, LINEC);
+        k2.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openMiuiAutostart(); }
+        });
+        keep.addView(k2);
+        addCard(keep);
 
         gap(6);
         LinearLayout stat = card();
@@ -1611,6 +2021,115 @@ public class MainActivity extends Activity {
             .show();
     }
 
+    void confirmRestartCam() {
+        new AlertDialog.Builder(this)
+            .setTitle("重启摄像头服务")
+            .setMessage("会在这台机器上执行 crowsnest 重启，约 10 秒后自动重连画面。")
+            .setPositiveButton("重启", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) { restartCamService(); }
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    void restartCamService() {
+        final String b = base();
+        if (b == null) return;
+        toast("正在重启摄像头服务…");
+        new Thread(new Runnable() {
+            public void run() {
+                String msg;
+                try {
+                    String r = httpPost(b + "/machine/services/restart?service=crowsnest", "{}");
+                    if (r.contains("\"result\"") && r.contains("ok")) msg = "摄像头服务已重启";
+                    else {
+                        // 老固件里服务名可能不是 crowsnest
+                        r = httpPost(b + "/machine/services/restart?service=mjpg-streamer", "{}");
+                        msg = (r.contains("ok")) ? "已重启 mjpg-streamer" : ("返回：" + r);
+                    }
+                } catch (Exception e) {
+                    msg = "重启失败：" + e;
+                }
+                final String fm = msg;
+                ui.post(new Runnable() {
+                    public void run() {
+                        toast(fm);
+                        ui.postDelayed(new Runnable() {
+                            public void run() { camStart(); }
+                        }, 10000);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    // ---------- 摄像头管理 ----------
+    void camDialog(final int edit) {
+        JSONObject p = cur();
+        if (p == null) return;
+        final JSONArray a = camsOf(p);
+        JSONObject old = edit >= 0 ? a.optJSONObject(edit) : null;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), 0);
+        box.addView(tv("名称", 12, SUB, false));
+        final EditText n1 = input();
+        n1.setHint("主机位");
+        n1.setText(old == null ? ("摄像头" + (a.length() + 1)) : old.optString("name", ""));
+        box.addView(n1);
+        gap(10);
+        box.addView(tv("地址（填到 /webcam/ 这一段就行）", 12, SUB, false));
+        final EditText n2 = input();
+        n2.setHint("http://43.108.100.147:8808/webcam/");
+        n2.setText(old == null ? "" : old.optString("url", ""));
+        box.addView(n2);
+        box.addView(tv("留空会自动用这台机器自己的 /webcam/。也可以填另一台机器的地址借用画面。", 11, SUB, false));
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+            .setTitle(edit < 0 ? "添加摄像头" : "编辑摄像头")
+            .setView(box)
+            .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    String nm = n1.getText().toString().trim();
+                    String url = normCam(n2.getText().toString());
+                    if (url.length() == 0) { toast("地址不能为空"); return; }
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("name", nm.length() == 0 ? ("摄像头" + (a.length() + 1)) : nm);
+                        o.put("url", url);
+                        if (edit < 0) {
+                            a.put(o);
+                            p.put("camIdx", a.length() - 1);
+                        } else {
+                            a.put(edit, o);
+                        }
+                        p.put("cams", a);
+                        p.remove("cam");
+                        p.remove("nocam");
+                        savePrefs();
+                    } catch (Exception e) { }
+                    setTab(TAB_DEVICE);
+                }
+            })
+            .setNegativeButton("取消", null);
+        if (edit >= 0) {
+            b.setNeutralButton("删除", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    try {
+                        a.remove(edit);
+                        p.put("cams", a);
+                        p.remove("cam");
+                        p.put("camIdx", 0);
+                        savePrefs();
+                    } catch (Exception e) { }
+                    setTab(TAB_DEVICE);
+                }
+            });
+        }
+        b.show();
+    }
+
     // ---------- 摄像头 ----------
     void setCamMode(boolean live) {
         camLiveMode = live;
@@ -1623,20 +2142,48 @@ public class MainActivity extends Activity {
         camStart();
     }
 
+    void camFailTick() {
+        camFail++;
+        long now = System.currentTimeMillis();
+        if (camFail >= 3 && now - camAutoAt > 300000L) {
+            camAutoAt = now;
+            camFail = 0;
+            ui.post(new Runnable() {
+                public void run() {
+                    if (tab != TAB_DEVICE || camImg == null) return;
+                    postCamStatus("连续 3 次连不上，自动重启摄像头服务…");
+                    restartCamService();
+                }
+            });
+        }
+    }
+
     void camStart() {
         camStop();
         if (camImg == null || base() == null) return;
-        if (camStatus != null) camStatus.setText("连接中…");
+        if (camUrl(camLiveMode) == null) {
+            camImg.setImageDrawable(null);
+            if (camStatus != null) {
+                camStatus.setText("这台还没添加摄像头\n点右上角的＋添加一个");
+                camStatus.setVisibility(View.VISIBLE);
+            }
+            return;
+        }
+        if (camStatus != null) {
+            camStatus.setText("连接中…");
+            camStatus.setVisibility(View.VISIBLE);
+        }
         camRunning = true;
+        final int ses = ++camSession;
         final boolean live = camLiveMode;
         final String url = camUrl(live);
         camThread = new Thread(new Runnable() {
             public void run() {
-                while (camRunning) {
+                while (camRunning && ses == camSession) {
                     try {
-                        if (live) streamLoop(url);
-                        else snapshotLoop(url);
-                    } catch (Exception e) { }
+                        if (live) streamLoop(url, ses);
+                        else snapshotLoop(url, ses);
+                    } catch (Exception e) { camFailTick(); }
                     if (!camRunning) break;
                     postCamStatus("重连中…");
                     try { Thread.sleep(1800); } catch (InterruptedException ie) { break; }
@@ -1649,28 +2196,43 @@ public class MainActivity extends Activity {
 
     void camStop() {
         camRunning = false;
+        camSession++;
+        java.net.HttpURLConnection c = camConn;
+        camConn = null;
+        if (c != null) { try { c.disconnect(); } catch (Exception ignore) { } }
         if (camThread != null) { camThread.interrupt(); camThread = null; }
     }
 
-    void snapshotLoop(String url) throws Exception {
-        while (camRunning) {
+    void snapshotLoop(String url, int ses) throws Exception {
+        while (camRunning && ses == camSession) {
             byte[] jpg = download(url);
-            if (jpg != null && jpg.length > 0) postJpeg(jpg);
+            if (ses != camSession) break;
+            if (jpg != null && jpg.length > 0) postJpeg(jpg, ses);
+            else camFailTick();
             Thread.sleep(1500);
         }
     }
 
-    void streamLoop(String url) throws Exception {
+    void streamLoop(String url, int ses) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        camConn = c;
         c.setConnectTimeout(5000);
         c.setReadTimeout(20000);
         c.setRequestProperty("Accept", "multipart/x-mixed-replace,image/jpeg");
+        int code = c.getResponseCode();
+        if (code >= 400) {
+            postCamStatus(code == 502 ? "摄像头服务没启动（502）" : ("HTTP " + code));
+            camFailTick();
+            c.disconnect();
+            if (camConn == c) camConn = null;
+            return;
+        }
         InputStream in = c.getInputStream();
         byte[] buf = new byte[8192];
         ByteArrayOutputStream frame = new ByteArrayOutputStream(16384);
         int prev = 0;
         long lastPost = 0;
-        while (camRunning) {
+        while (camRunning && ses == camSession) {
             int n = in.read(buf);
             if (n < 0) break;
             for (int i = 0; i < n; i++) {
@@ -1685,7 +2247,7 @@ public class MainActivity extends Activity {
                         byte[] jpg = frame.toByteArray();
                         frame.reset();
                         long now = System.currentTimeMillis();
-                        if (now - lastPost >= 90) { lastPost = now; postJpeg(jpg); }
+                        if (now - lastPost >= 90) { lastPost = now; postJpeg(jpg, ses); }
                     }
                 }
                 prev = v;
@@ -1693,6 +2255,8 @@ public class MainActivity extends Activity {
         }
         in.close();
         c.disconnect();
+        if (camConn == c) camConn = null;
+        if (ses == camSession && camRunning) camFailTick();
     }
 
     byte[] download(String url) throws Exception {
@@ -1711,12 +2275,14 @@ public class MainActivity extends Activity {
         return bo.toByteArray();
     }
 
-    void postJpeg(final byte[] jpg) {
+    void postJpeg(final byte[] jpg, final int ses) {
+        if (ses != camSession) return;
+        camFail = 0;
         final Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
         if (bmp == null) return;
         ui.post(new Runnable() {
             public void run() {
-                if (camImg != null) {
+                if (camImg != null && ses == camSession) {
                     camImg.setImageBitmap(bmp);
                     if (camStatus != null) camStatus.setVisibility(View.GONE);
                 }
@@ -1770,6 +2336,66 @@ public class MainActivity extends Activity {
                 }
             });
         }
+    }
+
+    boolean batteryIgnored() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 23) return true;
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Exception e) { return false; }
+    }
+
+    String aliveStatus() {
+        return batteryIgnored()
+                ? "电池优化：已放行 ✅ 后台可正常更新"
+                : "电池优化：未放行 ⚠️ 后台可能被冻结";
+    }
+
+    void askBattery() {
+        try {
+            Intent it = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            it.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(it);
+            toast("在弹出的系统页面里选「允许」");
+        } catch (Exception e) {
+            toast("系统不支持直接申请，请到 设置→电池→应用 里手动放行");
+        }
+    }
+
+    void openMiuiAutostart() {
+        try {
+            Intent it = new Intent();
+            it.setComponent(new ComponentName("com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity"));
+            startActivity(it);
+            toast("打开「自启动」允许本应用；顺手把后台联网设为允许");
+        } catch (Exception e) {
+            toast("没找到 MIUI 自启动页，请到 设置→应用→授权管理 手动开启自启动");
+        }
+    }
+
+    void startPrintNotify() {
+        if (printers.isEmpty()) return;
+        try {
+            JSONArray a = new JSONArray();
+            for (JSONObject o : printers) {
+                String h = o.optString("host", "");
+                if (h.length() == 0) continue;
+                JSONObject q = new JSONObject();
+                q.put("name", o.optString("name", "Arco"));
+                q.put("host", h);
+                a.put(q);
+            }
+            if (a.length() == 0) return;
+            Intent it = new Intent(this, PrintService.class);
+            it.putExtra("printers", a.toString());
+            startService(it);
+        } catch (Exception ignore) { }
+    }
+
+    void stopPrintNotify() {
+        try { stopService(new Intent(this, PrintService.class)); } catch (Exception ignore) { }
     }
 
     void maybeLoadEstimate(final String fn) {
@@ -1861,6 +2487,9 @@ public class MainActivity extends Activity {
         if (p < 0) p = 0;
         if (p > 1) p = 1;
         ring.setProgress((float) p);
+
+        // 打印中/暂停 → 起前台服务（会把所有机器都轮一遍，各给一条进度通知）
+        if ("printing".equals(state) || "paused".equals(state)) startPrintNotify();
 
         elapsed.setText(hm(dur));
         if (estSec > 0 && dur > 0) left.setText(hm(Math.max(0, estSec - dur)));
@@ -2147,6 +2776,16 @@ public class MainActivity extends Activity {
                             txt.addView(meta);
                             row.addView(txt, new LinearLayout.LayoutParams(0, -2, 1f));
 
+                            TextView pvBtn = tv("预览", 12, SUB, false);
+                            pvBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+                            pvBtn.setBackground(bgdc(CARD2, 10, LINEC));
+                            pvBtn.setOnClickListener(new View.OnClickListener() {
+                                public void onClick(View v) { previewPage(path); }
+                            });
+                            LinearLayout.LayoutParams pvp = new LinearLayout.LayoutParams(-2, -2);
+                            pvp.rightMargin = dp(6);
+                            row.addView(pvBtn, pvp);
+
                             TextView go = tv("打印", 12, TXT, true);
                             go.setPadding(dp(13), dp(7), dp(13), dp(7));
                             go.setBackground(bgd(CARD2, LINEC));
@@ -2270,6 +2909,171 @@ public class MainActivity extends Activity {
             })
             .setNegativeButton("取消", null)
             .show();
+    }
+
+
+    // ---------- 灯光控制 ----------
+    class Light {
+        String obj;     // output_pin.caselight
+        String name;    // caselight
+        String kind;    // pin / led
+        TextView chip;
+        boolean on;
+    }
+
+    void loadLights() {
+        if (lightBox == null) return;
+        lightBox.removeAllViews();
+        lightBox.addView(tv("读取中…", 12, SUB, false));
+        final String b = base();
+        if (b == null) return;
+        new Thread(new Runnable() {
+            public void run() {
+                final ArrayList<String[]> defs = new ArrayList<String[]>();
+                String err = null;
+                try {
+                    JSONArray objs = new JSONObject(http(b + "/printer/objects/list", "GET"))
+                            .getJSONObject("result").getJSONArray("objects");
+                    for (int i = 0; i < objs.length(); i++) {
+                        // Moonraker 的对象名是 "类型 名字"（空格分隔），不是点号
+                        String o = objs.getString(i);
+                        int sep = o.indexOf(' ');
+                        if (sep < 0) sep = o.indexOf('.');
+                        if (sep <= 0) continue;
+                        String type = o.substring(0, sep);
+                        String nm = o.substring(sep + 1);
+                        String kind = null;
+                        if ("output_pin".equals(type)) kind = "pin";
+                        else if ("neopixel".equals(type) || "led_strip".equals(type)
+                                || "dotstar".equals(type)) kind = "led";
+                        else if ("gcode_macro".equals(type)
+                                && nm.toUpperCase(Locale.US).indexOf("LIGHT") >= 0) kind = "macro";
+                        if (kind == null) continue;
+                        String low = nm.toLowerCase(Locale.US);
+                        if (low.contains("fan") || low.contains("pump") || low.contains("heat")
+                                || low.contains("bed") || low.contains("motor")
+                                || low.contains("probe") || low.contains("beep")) continue;
+                        defs.add(new String[]{o, nm, kind});
+                    }
+                } catch (Exception e) { err = e.getMessage(); }
+                final String fe = err;
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (lightBox == null) return;
+                        lightBox.removeAllViews();
+                        lights.clear();
+                        if (fe != null) { lightBox.addView(tv("读取失败：" + fe, 12, ERRC, false)); return; }
+                        if (defs.isEmpty()) {
+                            lightBox.addView(tv("没检测到可控灯光。需要 printer.cfg 里有 output_pin / neopixel / led_strip 段，"
+                                    + "或带 LIGHT 的 gcode_macro（如 TOGGLE_LIGHT）。", 11, SUB, false));
+                            return;
+                        }
+                        for (String[] d : defs) buildLightRow(d[0], d[1], d[2]);
+                        new Thread(new Runnable() { public void run() { readLightStates(); } }).start();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    void buildLightRow(String obj, String name, String kind) {
+        Light l = new Light();
+        l.obj = obj;
+        l.name = name;
+        l.kind = kind;
+        String label = "macro".equals(kind) ? "机箱灯" : name;
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(7), 0, dp(7));
+        row.addView(tv(label, 13, TXT, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView ch = tv("关", 12, SUB, true);
+        ch.setGravity(Gravity.CENTER);
+        ch.setPadding(dp(16), dp(7), dp(16), dp(7));
+        ch.setBackground(bgdc(CARD2, 10, LINEC));
+        l.chip = ch;
+        row.addView(ch);
+        ch.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleLight(l); }
+        });
+        lights.add(l);
+        lightBox.addView(row);
+    }
+
+    void toggleLight(final Light l) {
+        if ("macro".equals(l.kind)) {
+            l.chip.setText("…");
+            gcode(l.name, "灯光已切换");
+            ui.postDelayed(new Runnable() {
+                public void run() {
+                    new Thread(new Runnable() {
+                        public void run() { readLightState(l); }
+                    }).start();
+                }
+            }, 1500);
+            return;
+        }
+        final boolean on = !l.on;
+        l.on = on;
+        l.chip.setText(on ? "开" : "关");
+        l.chip.setTextColor(on ? 0xFFFFFFFF : SUB);
+        l.chip.setBackground(on ? bgd(ACCENT, ACCENT) : bgdc(CARD2, 10, LINEC));
+        String script;
+        if ("pin".equals(l.kind)) {
+            script = "SET_PIN PIN=" + l.name + " VALUE=" + (on ? "1" : "0");
+        } else {
+            int v = on ? 1 : 0;
+            script = "SET_LED LED=" + l.name + " RED=" + v + " GREEN=" + v + " BLUE=" + v;
+        }
+        gcode(script, on ? "灯光已开" : "灯光已关");
+    }
+
+    void readLightStates() {
+        final String b = base();
+        if (b == null) return;
+        for (final Light l : lights) readLightState(l);
+    }
+
+    void readLightState(final Light l) {
+        final String b = base();
+        if (b == null) return;
+        try {
+                String q = l.obj.replace(" ", "%20").replace(".", "%20");
+                JSONObject st = new JSONObject(http(b + "/printer/objects/query?" + q, "GET"))
+                        .getJSONObject("result").getJSONObject("status");
+                boolean on = false;
+                java.util.Iterator<String> it = st.keys();
+                while (it.hasNext()) {
+                    String k2 = it.next();
+                    if (!k2.contains(l.name)) continue;
+                    JSONObject o = st.optJSONObject(k2);
+                    if (o == null) continue;
+                    if ("pin".equals(l.kind)) {
+                        on = o.optDouble("value", 0) > 0.4;
+                    } else if ("macro".equals(l.kind)) {
+                        on = o.optInt("toggle_state", 0) != 0;
+                    } else {
+                        JSONArray cd = o.optJSONArray("color_data");
+                        if (cd == null) continue;
+                        for (int i = 0; i < cd.length() && !on; i++) {
+                            JSONArray px = cd.optJSONArray(i);
+                            if (px == null) continue;
+                            for (int j = 0; j < px.length(); j++) {
+                                if (px.optDouble(j, 0) > 0.05) { on = true; break; }
+                            }
+                        }
+                    }
+                }
+                final boolean fon = on;
+                ui.post(new Runnable() {
+                    public void run() {
+                        l.on = fon;
+                        l.chip.setText(fon ? "开" : "关");
+                        l.chip.setTextColor(fon ? 0xFFFFFFFF : SUB);
+                        l.chip.setBackground(fon ? bgd(ACCENT, ACCENT) : bgdc(CARD2, 10, LINEC));
+                    }
+                });
+        } catch (Exception ignore) { }
     }
 
     // ---------- 网络 ----------
@@ -2479,18 +3283,28 @@ public class MainActivity extends Activity {
     class BedMeshView extends View {
         double[][] d;
         double vmin, vmax;
+        double gx0 = Double.NaN, gx1 = Double.NaN, gy0 = Double.NaN, gy1 = Double.NaN;
         Paint cellPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        Paint txtPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint numPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         BedMeshView(Context c) {
             super(c);
-            txtPaint.setColor(0xFF2B1E24);
-            txtPaint.setTextAlign(Paint.Align.CENTER);
-            txtPaint.setFakeBoldText(true);
+            numPaint.setColor(0xFF2B1E24);
+            numPaint.setTextAlign(Paint.Align.CENTER);
+            numPaint.setFakeBoldText(true);
+            subPaint.setColor(0xFF8A7C83);
+            subPaint.setTextAlign(Paint.Align.CENTER);
+            subPaint.setFakeBoldText(true);
+            linePaint.setColor(0xFFC9B7BF);
+            linePaint.setStyle(Paint.Style.STROKE);
+            linePaint.setStrokeWidth(dp(1));
         }
 
-        void setData(double[][] data) {
+        void setData(double[][] data, double x0, double x1, double y0, double y1) {
             d = data;
+            gx0 = x0; gx1 = x1; gy0 = y0; gy1 = y1;
             vmin = Double.MAX_VALUE;
             vmax = -Double.MAX_VALUE;
             if (data != null) {
@@ -2505,26 +3319,42 @@ public class MainActivity extends Activity {
             invalidate();
         }
 
+        boolean hasGeo() {
+            return !Double.isNaN(gx0) && !Double.isNaN(gx1)
+                    && !Double.isNaN(gy0) && !Double.isNaN(gy1)
+                    && gx1 > gx0 && gy1 > gy0;
+        }
+
         @Override
         protected void onDraw(Canvas canvas) {
-            if (d == null || d.length == 0) {
+            int w = getWidth(), h = getHeight();
+            if (d == null || d.length == 0 || d[0].length == 0) {
                 cellPaint.setColor(0xFFE3D9DD);
-                canvas.drawRect(0, 0, getWidth(), getHeight(), cellPaint);
+                canvas.drawRect(0, 0, w, h, cellPaint);
                 return;
             }
             int rows = d.length, cols = d[0].length;
-            float cw = getWidth() / (float) cols;
-            float ch = getHeight() / (float) rows;
+            float left = dp(40), top = dp(18);
+            float gw = w - left - dp(12);
+            float gh = h - top - dp(44);
+            boolean axes = true;
+            if (gw < dp(60) || gh < dp(60)) {
+                axes = false;
+                left = 0; top = 0; gw = w; gh = h;
+            }
+            float cw = gw / cols, ch = gh / rows;
             float span = (float) (vmax - vmin);
             if (span < 0.0001f) span = 0.0001f;
 
-            txtPaint.setTextSize(Math.max(dp(8), Math.min(dp(11), cw / 4.6f)));
-            float baseY = txtPaint.getTextSize() / 2.6f;
+            numPaint.setTextSize(Math.max(dp(8), Math.min(dp(11), cw / 4.6f)));
+            float baseY = numPaint.getTextSize() / 2.6f;
 
             for (int r = 0; r < rows; r++) {
+                // r=0 是 Y 最小的一行（机身前方），画在底部；屏幕向上＝Y 增大
+                float y = top + gh - (r + 1) * ch;
                 for (int c = 0; c < cols; c++) {
                     double v = d[r][c];
-                    float x = c * cw, y = r * ch;
+                    float x = left + c * cw;
                     if (Double.isNaN(v)) {
                         cellPaint.setColor(0xFFEDE5E8);
                         canvas.drawRect(x + dp(1), y + dp(1), x + cw - dp(1), y + ch - dp(1), cellPaint);
@@ -2539,13 +3369,283 @@ public class MainActivity extends Activity {
                     }
                 }
             }
+
+            if (axes) drawAxes(canvas, left, top, gw, gh, rows, cols);
+        }
+
+        void drawAxes(Canvas canvas, float left, float top, float gw, float gh, int rows, int cols) {
+            canvas.drawRect(left, top, left + gw, top + gh, linePaint);
+            numPaint.setTextSize(dp(9));
+            final int n = 4;
+            for (int i = 0; i <= n; i++) {
+                float fx = left + gw * i / n;
+                canvas.drawLine(fx, top + gh, fx, top + gh + dp(3), linePaint);
+                numPaint.setTextAlign(Paint.Align.CENTER);
+                canvas.drawText(tickLabel(true, i, n, cols), fx, top + gh + dp(15), numPaint);
+
+                float fy = top + gh - gh * i / n;
+                canvas.drawLine(left - dp(3), fy, left, fy, linePaint);
+                numPaint.setTextAlign(Paint.Align.RIGHT);
+                canvas.drawText(tickLabel(false, i, n, rows), left - dp(5), fy + dp(3), numPaint);
+            }
+            numPaint.setTextAlign(Paint.Align.CENTER);
+
+            subPaint.setTextSize(dp(11));
+            canvas.drawText("后", left + gw / 2f, top - dp(5), subPaint);
+            float ry = top + gh + dp(33);
+            subPaint.setTextAlign(Paint.Align.LEFT);
+            canvas.drawText("左", left, ry, subPaint);
+            subPaint.setTextAlign(Paint.Align.CENTER);
+            canvas.drawText("前", left + gw / 2f, ry, subPaint);
+            subPaint.setTextAlign(Paint.Align.RIGHT);
+            canvas.drawText("右", left + gw, ry, subPaint);
+            subPaint.setTextAlign(Paint.Align.CENTER);
+        }
+
+        String tickLabel(boolean isX, int i, int n, int count) {
+            if (hasGeo()) {
+                double lo = isX ? gx0 : gy0;
+                double hi = isX ? gx1 : gy1;
+                return String.format(Locale.US, "%.0f", lo + (hi - lo) * i / n);
+            }
+            return "#" + Math.round((count - 1) * i / (float) n);
         }
 
         void paintText(Canvas canvas, String t2, float cx, float cy) {
-            txtPaint.setColor(0xFF2B1E24);
-            canvas.drawText(t2, cx, cy + dp(1), txtPaint);
-            txtPaint.setColor(0xFF2B1E24);
-            canvas.drawText(t2, cx, cy, txtPaint);
+            numPaint.setColor(0xFF2B1E24);
+            numPaint.setTextAlign(Paint.Align.CENTER);
+            canvas.drawText(t2, cx, cy + dp(1), numPaint);
+            canvas.drawText(t2, cx, cy, numPaint);
+        }
+    }
+
+    // ---- GPreviewBegin ----
+    static class MeshLayer {
+        float z;
+        float[] seg = new float[1024];
+        int n = 0;
+
+        void add(float x0, float y0, float x1, float y1) {
+            if (n + 4 > seg.length) {
+                float[] t2 = new float[seg.length * 2];
+                System.arraycopy(seg, 0, t2, 0, n);
+                seg = t2;
+            }
+            seg[n++] = x0;
+            seg[n++] = y0;
+            seg[n++] = x1;
+            seg[n++] = y1;
+        }
+    }
+
+    static class GPreview {
+        ArrayList<MeshLayer> layers = new ArrayList<MeshLayer>();
+        float minx = Float.MAX_VALUE, maxx = -Float.MAX_VALUE;
+        float miny = Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
+        float maxz = 0;
+        int segCount = 0;
+    }
+
+    static GPreview parseGcode(String text) {
+        GPreview gp = new GPreview();
+        MeshLayer cur = null;
+        float x = 0, y = 0, z = 0;
+        double e = 0;
+        boolean absPos = true, absE = true;
+        String[] lines = text.split("\n");
+        for (String raw : lines) {
+            if (raw == null) continue;
+            int sc = raw.indexOf(';');
+            String ln = (sc >= 0 ? raw.substring(0, sc) : raw).trim();
+            if (ln.length() < 2) continue;
+            char c0 = Character.toUpperCase(ln.charAt(0));
+            if (c0 != 'G' && c0 != 'M') continue;
+
+            float[] v = new float[26];
+            boolean[] hv = new boolean[26];
+            int code = -1;
+            char cmdLetter = 0;
+            int i = 0;
+            boolean first = true;
+            while (i < ln.length()) {
+                char ch = ln.charAt(i);
+                if (!Character.isLetter(ch)) { i++; continue; }
+                char up = Character.toUpperCase(ch);
+                i++;
+                int st = i;
+                if (i < ln.length() && (ln.charAt(i) == '-' || ln.charAt(i) == '+')) i++;
+                while (i < ln.length()) {
+                    char cd = ln.charAt(i);
+                    if (Character.isDigit(cd) || cd == '.') i++;
+                    else break;
+                }
+                String num = ln.substring(st, i);
+                if (first) {
+                    cmdLetter = up;
+                    if (num.length() > 0) {
+                        try { code = (int) Float.parseFloat(num); } catch (Exception ex) { code = -1; }
+                    }
+                    first = false;
+                } else if (num.length() > 0) {
+                    try {
+                        int k2 = up - 'A';
+                        if (k2 >= 0 && k2 < 26) { v[k2] = Float.parseFloat(num); hv[k2] = true; }
+                    } catch (Exception ex) { }
+                }
+            }
+
+            if (cmdLetter == 'M') {
+                if (code == 82) absE = true;
+                else if (code == 83) absE = false;
+                continue;
+            }
+            if (code == 90) { absPos = true; continue; }
+            if (code == 91) { absPos = false; continue; }
+            if (code == 92) { e = 0; continue; }
+            if (code == 28) continue;
+            if (code != 0 && code != 1 && code != 2 && code != 3) continue;
+
+            float nx = x, ny = y, nz = z;
+            if (hv['X' - 'A']) nx = absPos ? v['X' - 'A'] : x + v['X' - 'A'];
+            if (hv['Y' - 'A']) ny = absPos ? v['Y' - 'A'] : y + v['Y' - 'A'];
+            if (hv['Z' - 'A']) nz = absPos ? v['Z' - 'A'] : z + v['Z' - 'A'];
+
+            boolean ext = false;
+            if (hv['E' - 'A']) {
+                if (absE) { ext = v['E' - 'A'] > e + 0.0001; e = v['E' - 'A']; }
+                else { ext = v['E' - 'A'] > 0.0001; e += v['E' - 'A']; }
+            }
+
+            if (Math.abs(nz - z) > 0.0005) {
+                z = nz;
+                cur = null;
+            }
+
+            if (ext) {
+                if (cur == null) {
+                    cur = new MeshLayer();
+                    cur.z = z;
+                    gp.layers.add(cur);
+                    if (z > gp.maxz) gp.maxz = z;
+                }
+                if (Math.abs(nx - x) > 0.0005 || Math.abs(ny - y) > 0.0005) {
+                    cur.add(x, y, nx, ny);
+                    gp.segCount++;
+                    if (nx < gp.minx) gp.minx = nx;
+                    if (nx > gp.maxx) gp.maxx = nx;
+                    if (ny < gp.miny) gp.miny = ny;
+                    if (ny > gp.maxy) gp.maxy = ny;
+                    if (x < gp.minx) gp.minx = x;
+                    if (x > gp.maxx) gp.maxx = x;
+                    if (y < gp.miny) gp.miny = y;
+                    if (y > gp.maxy) gp.maxy = y;
+                    if (gp.segCount > 800000) break;
+                }
+            }
+            x = nx;
+            y = ny;
+        }
+        if (gp.segCount == 0) {
+            gp.minx = 0; gp.maxx = 100; gp.miny = 0; gp.maxy = 100;
+        } else {
+            float pad = 3f;
+            gp.minx -= pad; gp.maxx += pad; gp.miny -= pad; gp.maxy += pad;
+        }
+        return gp;
+    }
+    // ---- GPreviewEnd ----
+
+    // ---------- G-code 预览视图 ----------
+    class PreviewView extends View {
+        GPreview gp;
+        int upTo = 0;
+        float rot = 30f;
+        float downX = -1;
+        Matrix mtx = new Matrix();
+        float[] mv = new float[9];
+        Paint pLine = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint pCur = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint pBg = new Paint();
+
+        PreviewView(Context c) {
+            super(c);
+            pLine.setColor(0xFFCDB4BF);
+            pCur.setColor(ACCENT);
+            pBg.setColor(0x00FFFFFF);
+        }
+
+        void setPreview(GPreview g) { gp = g; upTo = 0; invalidate(); }
+
+        void setUpTo(int i) { upTo = i; invalidate(); }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent e) {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) { downX = e.getX(); return true; }
+            if (e.getAction() == MotionEvent.ACTION_MOVE && downX >= 0) {
+                rot += (e.getX() - downX) * 0.8f;
+                downX = e.getX();
+                invalidate();
+                return true;
+            }
+            if (e.getAction() == MotionEvent.ACTION_UP) { downX = -1; return true; }
+            return super.onTouchEvent(e);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            int w = getWidth(), h = getHeight();
+            canvas.drawRect(0, 0, w, h, pBg);
+            if (gp == null || gp.layers.isEmpty()) return;
+
+            float cosT = 0.55f;
+            float cx = (gp.minx + gp.maxx) / 2f;
+            float cy = (gp.miny + gp.maxy) / 2f;
+            float a = (float) Math.cos(Math.toRadians(rot));
+            float si = (float) Math.sin(Math.toRadians(rot));
+
+            float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE;
+            float minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+            for (int ix = 0; ix < 2; ix++) {
+                for (int iy = 0; iy < 2; iy++) {
+                    for (int iz = 0; iz < 2; iz++) {
+                        float px = ix == 0 ? gp.minx : gp.maxx;
+                        float py = iy == 0 ? gp.miny : gp.maxy;
+                        float pz = iz == 0 ? 0 : gp.maxz;
+                        float X = (px - cx) * a - (py - cy) * si;
+                        float Y = -((px - cx) * si + (py - cy) * a) * cosT - pz;
+                        if (X < minX) minX = X;
+                        if (X > maxX) maxX = X;
+                        if (Y < minY) minY = Y;
+                        if (Y > maxY) maxY = Y;
+                    }
+                }
+            }
+            float bw = Math.max(1f, maxX - minX);
+            float bh = Math.max(1f, maxY - minY);
+            float k = Math.min((w - dp(18)) / bw, (h - dp(18)) / bh);
+            float ox = (w - bw * k) / 2f - minX * k;
+            float oy = (h - bh * k) / 2f - minY * k;
+
+            int L = Math.min(upTo, gp.layers.size() - 1);
+            float e0 = ox - k * a * cx + k * si * cy;
+            float f0 = oy + k * cosT * (si * cx + a * cy);
+            pLine.setStrokeWidth(1f / k);
+            pCur.setStrokeWidth(1.8f / k);
+
+            mv[0] = k * a;  mv[1] = -k * si; mv[2] = e0;
+            mv[3] = -k * cosT * si; mv[4] = -k * cosT * a;
+            mv[6] = 0; mv[7] = 0; mv[8] = 1;
+
+            for (int i = 0; i <= L; i++) {
+                MeshLayer ml = gp.layers.get(i);
+                if (ml.n == 0) continue;
+                mv[5] = f0 - k * ml.z;
+                mtx.setValues(mv);
+                canvas.save();
+                canvas.concat(mtx);
+                canvas.drawLines(ml.seg, 0, ml.n, i == L ? pCur : pLine);
+                canvas.restore();
+            }
         }
     }
 
