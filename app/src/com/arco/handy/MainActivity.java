@@ -17,6 +17,7 @@ import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -105,6 +106,9 @@ public class MainActivity extends Activity {
     long lastFilTs = 0;
     long lastFlowAdjust = 0;
     Button btnPause, btnStop;
+    LinearLayout doneBar;
+    TextView doneTxt, doneAck;
+    String doneKey = "";
     LinearLayout fileBox;
     RingView ring;
     ImageView camImg;
@@ -119,6 +123,7 @@ public class MainActivity extends Activity {
     TextView liveTxt;
     String material = "";
     TextView[] matChips = new TextView[4];
+    TextView capChip;
     TextView sliceTxt;
     String sliceFil = "";
     boolean flowFromSlice;
@@ -460,6 +465,12 @@ public class MainActivity extends Activity {
         }
         material = sp.getString("material", "");
         maxFlow = sp.getFloat("maxFlow", 0f);
+        if (!sp.getBoolean("noCapV124", false)) {   // 一次性迁移：清掉旧版遗留的固定上限（30 之类）
+            maxFlow = 0;
+            material = "";
+            sp.edit().putFloat("maxFlow", 0f).putString("material", "")
+                    .putBoolean("noCapV124", true).apply();
+        }
         if (!sp.getBoolean("autoFlowDefault", false)) {   // 一次性迁移：默认关
             sp.edit().putBoolean("autoFlow", false).putBoolean("autoFlowDefault", true).apply();
         }
@@ -489,6 +500,43 @@ public class MainActivity extends Activity {
         rp.bottomMargin = dp(10);
         c1.addView(r1, rp);
         c1.addView(r2);
+
+        // 打印结束后的“知道了”条：点一下就不再重复提醒这次任务
+        doneBar = new LinearLayout(this);
+        doneBar.setOrientation(LinearLayout.HORIZONTAL);
+        doneBar.setGravity(Gravity.CENTER_VERTICAL);
+        doneBar.setPadding(dp(13), dp(9), dp(9), dp(9));
+        doneBar.setBackground(bgd(0x1A34C77B, 0x5534C77B));
+        doneTxt = tv("打印完成", 12, TXT, false);
+        doneTxt.setSingleLine(true);
+        doneTxt.setEllipsize(TextUtils.TruncateAt.END);
+        doneBar.addView(doneTxt, new LinearLayout.LayoutParams(0, -2, 1f));
+        doneAck = tv("知道了", 12, Color.WHITE, true);
+        doneAck.setGravity(Gravity.CENTER);
+        doneAck.setPadding(dp(14), dp(7), dp(14), dp(7));
+        doneAck.setBackground(bgd(0xFF34C77B, 0xFF34C77B));
+        LinearLayout.LayoutParams ackP = new LinearLayout.LayoutParams(-2, -2);
+        ackP.leftMargin = dp(8);
+        doneBar.addView(doneAck, ackP);
+        LinearLayout.LayoutParams dbarP = new LinearLayout.LayoutParams(-1, -2);
+        dbarP.topMargin = dp(12);
+        doneBar.setVisibility(View.GONE);
+        c1.addView(doneBar, dbarP);
+        doneAck.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String h = base();
+                if (h != null && doneKey.length() > 0) {
+                    sp.edit().putString("doneAck_" + h, doneKey).apply();
+                    try {
+                        android.app.NotificationManager nm =
+                                (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                        if (nm != null) nm.cancel(PrintService.BASE_DONE + Math.abs(h.hashCode()) % 200);
+                    } catch (Exception ignore) { }
+                }
+                doneBar.setVisibility(View.GONE);
+                toast("知道了，这次不再提醒；下次打印会自动提醒");
+            }
+        });
 
         // 速度
         LinearLayout spRow = new LinearLayout(this);
@@ -551,13 +599,32 @@ public class MainActivity extends Activity {
                         matChips[k].setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
                     }
                     flowFromSlice = false;
+                    refreshMatChips();
                     refreshFlowText();
                     refreshSliceLabel();
-                    toast(m2 + " 上限 " + String.format(Locale.US, "%.1f", maxFlow) + " mm³/s");
+                    toast(m2 + " 参考上限 " + String.format(Locale.US, "%.1f", maxFlow)
+                            + " mm³/s（超了只告警，不会限速；点「不限」可关掉）");
                 }
             });
             matRow.addView(mc, mp2);
         }
+        capChip = tv("不限", 11, maxFlow <= 0 ? ACCENT : SUB, true);
+        capChip.setGravity(Gravity.CENTER);
+        capChip.setPadding(0, dp(8), 0, dp(8));
+        capChip.setBackground(maxFlow <= 0 ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+        capChip.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                material = "";
+                maxFlow = 0;
+                flowFromSlice = false;
+                sp.edit().putString("material", "").putFloat("maxFlow", 0f).apply();
+                refreshMatChips();
+                refreshFlowText();
+                refreshSliceLabel();
+                toast("已取消上限：只显示流量，不告警也不降速");
+            }
+        });
+        matRow.addView(capChip, new LinearLayout.LayoutParams(0, -2, 1f));
         c1.addView(matRow);
         sliceTxt = tv("", 11, SUB, false);
         sliceTxt.setPadding(dp(2), dp(7), 0, 0);
@@ -584,7 +651,8 @@ public class MainActivity extends Activity {
                 flowAutoChip.setText(autoFlow ? "开" : "关");
                 flowAutoChip.setTextColor(autoFlow ? ACCENT : SUB);
                 flowAutoChip.setBackground(autoFlow ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
-                toast(autoFlow ? "超限会自动降速保护" : "只报警，不动速度");
+                if (autoFlow && maxFlow <= 0) toast("开了，但现在没有上限，不会触发；点材料或 ±0.5 设个上限才生效");
+                else toast(autoFlow ? "超限会自动降速保护" : "只报警，不动速度");
             }
         });
 
@@ -1892,15 +1960,15 @@ public class MainActivity extends Activity {
         keep.addView(tv("后台保活（通知进度不掉线）", 13, SUB, false));
         keep.addView(tv(aliveStatus(), 12, batteryIgnored() ? SUB : WARN, false));
         keep.addView(tv("已内置：前台服务 + 唤醒锁 + 15 分钟闹钟 + 系统定时任务 + 开机自启。"
-                + "系统层面还需要放行电池优化，否则后台会被冻结。", 11, SUB, false));
+                + "系统层面还需要放行电池优化和自启动，否则后台会被冻结。", 11, SUB, false));
         Button k1 = btn("放行电池优化", TXT, CARD2, LINEC);
         k1.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) { askBattery(); }
         });
         keep.addView(k1);
-        Button k2 = btn("MIUI 自启动 / 后台联网", TXT, CARD2, LINEC);
+        Button k2 = btn("自启动 / 后台运行（" + brand() + "）", TXT, CARD2, LINEC);
         k2.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { openMiuiAutostart(); }
+            public void onClick(View v) { openAutoStart(); }
         });
         keep.addView(k2);
         addCard(keep);
@@ -2384,16 +2452,93 @@ public class MainActivity extends Activity {
         }
     }
 
-    void openMiuiAutostart() {
-        try {
-            Intent it = new Intent();
-            it.setComponent(new ComponentName("com.miui.securitycenter",
-                    "com.miui.permcenter.autostart.AutoStartManagementActivity"));
-            startActivity(it);
-            toast("打开「自启动」允许本应用；顺手把后台联网设为允许");
-        } catch (Exception e) {
-            toast("没找到 MIUI 自启动页，请到 设置→应用→授权管理 手动开启自启动");
+    /** 当前手机品牌，用来给按钮和提示起个对的名字 */
+    String brand() {
+        String m = (Build.MANUFACTURER + " " + Build.BRAND + " " + Build.MODEL).toLowerCase(Locale.US);
+        if (m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")) return "小米";
+        if (m.contains("honor") || m.contains("hihonor")) return "荣耀";
+        if (m.contains("huawei")) return "华为";
+        if (m.contains("oneplus")) return "一加";
+        if (m.contains("realme")) return "realme";
+        if (m.contains("oppo") || m.contains("oplus")) return "OPPO";
+        if (m.contains("iqoo")) return "iQOO";
+        if (m.contains("vivo")) return "vivo";
+        if (m.contains("meizu")) return "魅族";
+        if (m.contains("samsung")) return "三星";
+        if (m.contains("asus")) return "华硕";
+        if (m.contains("lenovo") || m.contains("zuk")) return "联想";
+        if (m.contains("nubia") || m.contains("zte")) return "努比亚";
+        if (m.contains("motorola") || m.contains("moto")) return "摩托罗拉";
+        if (m.contains("google") || m.contains("pixel")) return "原生安卓";
+        String mf = Build.MANUFACTURER;
+        return mf == null || mf.length() == 0 ? "本机" : mf;
+    }
+
+    /** 各家「自启动 / 后台联网」页面：能打开就打开，打不开退到应用详情页 */
+    void openAutoStart() {
+        String b = brand();
+        String[][] cands;
+        if ("小米".equals(b)) cands = new String[][]{
+                {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+                {"com.miui.securitycenter", "com.miui.powercenter.PowerSettings"}};
+        else if ("华为".equals(b)) cands = new String[][]{
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity"},
+                {"com.huawei.systemmanager", "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"}};
+        else if ("荣耀".equals(b)) cands = new String[][]{
+                {"com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+                {"com.hihonor.systemmanager", "com.hihonor.systemmanager.optimize.process.ProtectActivity"}};
+        else if ("OPPO".equals(b)) cands = new String[][]{
+                {"com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"},
+                {"com.oplus.safecenter", "com.oplus.safecenter.startupapp.StartupAppListActivity"},
+                {"com.coloros.oppoguardelf", "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity"},
+                {"com.oplus.battery", "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity"}};
+        else if ("一加".equals(b)) cands = new String[][]{
+                {"com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"},
+                {"com.oplus.safecenter", "com.oplus.safecenter.startupapp.StartupAppListActivity"}};
+        else if ("realme".equals(b)) cands = new String[][]{
+                {"com.realme.securitycheck", "com.realme.securitycheck.activity.StartupAppListActivity"},
+                {"com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity"}};
+        else if ("vivo".equals(b) || "iQOO".equals(b)) cands = new String[][]{
+                {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+                {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager"},
+                {"com.vivo.abe", "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity"}};
+        else if ("魅族".equals(b)) cands = new String[][]{
+                {"com.meizu.safe", "com.meizu.safe.permission.SmartBGActivity"},
+                {"com.meizu.safe", "com.meizu.safe.security.SHOW_APPSEC"}};
+        else if ("三星".equals(b)) cands = new String[][]{
+                {"com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"},
+                {"com.samsung.android.sm", "com.samsung.android.sm.ui.battery.BatteryActivity"}};
+        else if ("华硕".equals(b)) cands = new String[][]{
+                {"com.asus.mobilemanager", "com.asus.mobilemanager.powersaver.PowerSaverSettings"}};
+        else if ("联想".equals(b)) cands = new String[][]{
+                {"com.lenovo.powersetting", "com.lenovo.powersetting.PowerSettingActivity"}};
+        else if ("摩托罗拉".equals(b)) cands = new String[][]{
+                {"com.motorola.motocare", "com.motorola.motocare.performance.PhonePerformanceActivity"}};
+        else cands = new String[0][];
+
+        for (String[] c : cands) {
+            try {
+                Intent it = new Intent();
+                it.setComponent(new ComponentName(c[0], c[1]));
+                if (getPackageManager().resolveActivity(it, 0) == null) continue;
+                startActivity(it);
+                toast("在「" + b + "」页面里把本应用的自启动 / 后台运行设为允许");
+                return;
+            } catch (Exception ignore) { }
         }
+
+        // 兜底：各家系统都有的「应用详情」页，里面能改自启动、后台活动和省电策略
+        try {
+            Intent it = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            it.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(it);
+            toast("没找到「" + b + "」的专项页，已打开应用信息页：把自启动、后台活动都设为允许");
+            return;
+        } catch (Exception ignore) { }
+
+        toast("请到 设置→应用→本应用 里手动允许自启动与后台运行");
     }
 
     void startPrintNotify() {
@@ -2520,6 +2665,23 @@ public class MainActivity extends Activity {
         filament.setText(fil > 0 ? String.format(Locale.US, "%.1f m", fil / 1000.0) : "—");
         msg.setText(cn);
 
+        // 结束提醒条：同一次任务点过「知道了」就不再出现
+        boolean endedNow = "complete".equals(state) || "cancelled".equals(state) || "error".equals(state);
+        String jk = endedNow ? PrintService.jobKey(ps) : "";
+        String hb2 = base();
+        boolean acked = endedNow && jk.length() > 0 && hb2 != null
+                && jk.equals(sp.getString("doneAck_" + hb2, ""));
+        if (doneBar != null) {
+            if (endedNow && jk.length() > 0 && !acked) {
+                doneKey = jk;
+                doneTxt.setText(("complete".equals(state) ? "打印完成" : ("error".equals(state) ? "打印出错" : "打印已取消"))
+                        + " · 点「知道了」停止重复提醒");
+                doneBar.setVisibility(View.VISIBLE);
+            } else {
+                doneBar.setVisibility(View.GONE);
+            }
+        }
+
         if (sleepImg != null && sleepTxt != null) {
             boolean busy = "printing".equals(state) || "paused".equals(state);
             sleepImg.setImageResource(busy ? R.drawable.sagiri_awake : R.drawable.sagiri_sleep);
@@ -2642,14 +2804,20 @@ public class MainActivity extends Activity {
             matChips[k].setTextColor(on ? ACCENT : SUB);
             matChips[k].setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
         }
+        if (capChip != null) {
+            boolean on = maxFlow <= 0;
+            capChip.setTextColor(on ? ACCENT : SUB);
+            capChip.setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+        }
     }
 
     void refreshSliceLabel() {
         if (sliceTxt == null) return;
         if (flowFromSlice) sliceTxt.setText("切片设定 " + String.format(Locale.US, "%.1f", maxFlow) + " · 已采用");
-        else if (maxFlow > 0) sliceTxt.setText("手动上限 " + String.format(Locale.US, "%.1f", maxFlow) + " mm³/s");
-        else if (sliceFil.length() > 0) sliceTxt.setText("切片材料 " + sliceFil + " · 未写上限，默认不限制");
-        else sliceTxt.setText("默认不限制；点材料或 ±0.5 才开保护");
+        else if (maxFlow > 0) sliceTxt.setText("参考上限 " + String.format(Locale.US, "%.1f", maxFlow)
+                + " mm³/s · 仅告警，不自动限速");
+        else if (sliceFil.length() > 0) sliceTxt.setText("切片材料 " + sliceFil + " · 无上限（只显示流量）");
+        else sliceTxt.setText("无上限：只显示实时流量，不告警、不降速");
     }
 
     String httpRange(String url, String range) throws Exception {
@@ -2680,7 +2848,7 @@ public class MainActivity extends Activity {
         String now = "printing".equals(lastPrintState) || flowNow > 0
                 ? String.format(Locale.US, "%.1f", flowNow) : "—";
         if (maxFlow <= 0) {
-            flowTxt.setText(now + " / 未设上限");
+            flowTxt.setText(now + " mm³/s · 不限");
             flowTxt.setTextColor(TXT);
             return;
         }
@@ -2689,9 +2857,11 @@ public class MainActivity extends Activity {
     }
 
     void setMaxFlow(double delta) {
-        double v = maxFlow <= 0 ? 12.0 + delta : maxFlow + delta;
+        // 无上限时按当前实测流量起步，上限最多放到 200，不再固定 30
+        double base = maxFlow > 0 ? maxFlow : (flowNow > 1 ? Math.round(flowNow) : 20.0);
+        double v = base + delta;
         if (v < 1) v = 1;
-        if (v > 30) v = 30;
+        if (v > 200) v = 200;
         maxFlow = Math.round(v * 10) / 10.0;
         sp.edit().putFloat("maxFlow", (float) maxFlow).apply();
         refreshFlowText();

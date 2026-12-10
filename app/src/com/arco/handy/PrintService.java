@@ -12,6 +12,7 @@ import android.app.job.JobScheduler;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -38,6 +39,7 @@ import java.util.concurrent.TimeUnit;
 public class PrintService extends Service {
 
     static final String CH = "arco_print";
+    static final String CH_DONE = "arco_done";
     static final int ID_CHECK = 1000;
     static final int BASE_ID = 2000;      // 进度通知：BASE_ID + hash%200
     static final int BASE_DONE = 2400;    // 结束通知
@@ -49,6 +51,7 @@ public class PrintService extends Service {
         int lastPct = -1;
         boolean doneShown = false;
         String state = "";   // 最近一次成功读到的状态
+        String pendKey = ""; // 本条结束通知对应的任务标识
         int fails = 0;
         int id, idDone;
     }
@@ -77,7 +80,17 @@ public class PrintService extends Service {
         NotificationChannel ch = new NotificationChannel(CH, "打印进度", NotificationManager.IMPORTANCE_LOW);
         ch.setShowBadge(false);
         ch.setSound(null, null);
+        ch.enableVibration(false);
         m.createNotificationChannel(ch);
+
+        // 完成/出错/取消单独走一条会响的渠道，进度条那条保持安静
+        NotificationChannel done = new NotificationChannel(CH_DONE, "打印完成提醒",
+                NotificationManager.IMPORTANCE_HIGH);
+        done.setShowBadge(true);
+        done.enableVibration(true);
+        done.setVibrationPattern(new long[]{0, 300, 150, 300, 150, 400});
+        done.enableLights(true);
+        m.createNotificationChannel(done);
     }
 
     @Override
@@ -209,12 +222,23 @@ public class PrintService extends Service {
         }
 
         if ("complete".equals(state) || "cancelled".equals(state) || "error".equals(state)) {
+            String key = jobKey(ps);
+            SharedPreferences pref = getSharedPreferences("arco", MODE_PRIVATE);
+            String ack = pref.getString("doneAck_" + m.host, "");
+            String noted = pref.getString("doneNote_" + m.host, "");
             if (!m.doneShown) {
                 m.doneShown = true;
-                String t = "complete".equals(state) ? "打印完成 100%"
-                        : ("error".equals(state) ? "打印出错" : "打印已取消");
+                m.pendKey = key;
                 try { nm.cancel(m.id); } catch (Exception ignore) { }
-                try { nm.notify(m.idDone, build(m, t, fn, 100, false, true)); } catch (Exception ignore) { }
+                if (key.length() > 0 && (key.equals(ack) || key.equals(noted))) {
+                    // 这次结果已经提醒过（或用户点过「知道了」）：只静默收尾，不再响
+                    try { nm.cancel(m.idDone); } catch (Exception ignore) { }
+                } else {
+                    if (key.length() > 0) pref.edit().putString("doneNote_" + m.host, key).apply();
+                    String t = "complete".equals(state) ? "打印完成 100%"
+                            : ("error".equals(state) ? "打印出错" : "打印已取消");
+                    try { nm.notify(m.idDone, build(m, t, fn, 100, false, true)); } catch (Exception ignore) { }
+                }
             }
             return false;
         }
@@ -225,6 +249,18 @@ public class PrintService extends Service {
         m.doneShown = false;
         try { nm.cancel(m.id); } catch (Exception ignore) { }
         return false;
+    }
+
+    /** 用「文件名 + 时长」给每一次打印任务生成唯一标识，用来区分是不是同一次结束 */
+    public static String jobKey(JSONObject ps) {
+        if (ps == null) return "";
+        String fn = ps.optString("filename", "");
+        double st = ps.optDouble("start_time", 0);
+        double td = ps.optDouble("total_duration", 0);
+        double pd = ps.optDouble("print_duration", 0);
+        double stamp = st > 0 ? st : (td > 0 ? td : pd);
+        if (fn.length() == 0 && stamp <= 0) return "";
+        return fn + "#" + (long) Math.round(stamp);
     }
 
     void push(M m, String text, String sub, int pct) {
@@ -264,6 +300,7 @@ public class PrintService extends Service {
     }
 
     Notification build(M m, String text, String sub, int pct, boolean indet, boolean done) {
+        boolean alert = done && getSharedPreferences("arco", MODE_PRIVATE).getBoolean("doneAlert", true);
         Intent open = new Intent(this, MainActivity.class);
         open.putExtra("host", m.host);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -271,8 +308,13 @@ public class PrintService extends Service {
                 Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
 
         Notification.Builder b;
-        if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, CH);
+        if (Build.VERSION.SDK_INT >= 26) b = new Notification.Builder(this, alert ? CH_DONE : CH);
         else b = new Notification.Builder(this);
+
+        if (alert && Build.VERSION.SDK_INT < 26) {
+            b.setPriority(Notification.PRIORITY_HIGH);
+            b.setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS);
+        }
 
         b.setSmallIcon(R.drawable.ic_stat_arco)
                 .setContentTitle(m.name)
@@ -282,6 +324,23 @@ public class PrintService extends Service {
                 .setContentIntent(pi)
                 .setOngoing(!done);
         if (sub != null && sub.length() > 0) b.setSubText(sub);
+
+        if (done) {
+            // 通知上直接给一个「知道了」按钮：点掉就不再重复提醒这次任务
+            try {
+                Intent ack = new Intent(this, ArcoAckReceiver.class);
+                ack.setAction(ArcoAckReceiver.ACTION_ACK);
+                ack.putExtra("host", m.host);
+                ack.putExtra("key", m.pendKey);
+                ack.putExtra("id", m.idDone);
+                PendingIntent api = PendingIntent.getBroadcast(this,
+                        7000 + Math.abs(m.host.hashCode()) % 200, ack,
+                        Build.VERSION.SDK_INT >= 23
+                                ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)
+                                : PendingIntent.FLAG_UPDATE_CURRENT);
+                b.addAction(android.R.drawable.ic_menu_close_clear_cancel, "知道了", api);
+            } catch (Exception ignore) { }
+        }
 
         if (done) b.setProgress(0, 0, false);
         else b.setProgress(100, pct, indet);
