@@ -21,7 +21,7 @@ $BT/aapt2 link -o $OUT/base.apk \
   --java $OUT/gen \
   --min-sdk-version 21 \
   --target-sdk-version 33 \
-  --version-code 49 --version-name 1.2.4 \
+  --version-code 50 --version-name 1.2.5 \
   $OUT/res.zip
 
 echo "== 3/5 javac =="
@@ -59,8 +59,8 @@ fi
 
 $JDK/bin/java -jar $BT/lib/apksigner.jar sign \
   --ks arco.keystore --ks-pass pass:"${KS_PASS:?请先 export KS_PASS=你的签名密码}" --key-pass pass:"${KS_PASS:?请先 export KS_PASS=你的签名密码}" \
-  --out ARCO3D-1.2.4.apk $OUT/aligned.apk
+  --out ARCO3D-1.2.5.apk $OUT/aligned.apk
 
-$JDK/bin/java -jar $BT/lib/apksigner.jar verify --print-certs ARCO3D-1.2.4.apk | head -6
-ls -lh ARCO3D-1.2.4.apk
+$JDK/bin/java -jar $BT/lib/apksigner.jar verify --print-certs ARCO3D-1.2.5.apk | head -6
+ls -lh ARCO3D-1.2.5.apk
 echo "== 完成 =="

@@ -25,12 +25,14 @@ import android.text.InputType;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -303,6 +305,43 @@ public class MainActivity extends Activity {
         return o == null ? null : o.optString("host", "");
     }
 
+    // ---------- 访问口令 ----------
+    /** 这台机器配了账号密码就返回 Basic 头，没配返回 null（老配置行为不变） */
+    static String basicAuth(String user, String pass) {
+        if (user == null || user.length() == 0) return null;
+        try {
+            String s = user + ":" + (pass == null ? "" : pass);
+            return "Basic " + Base64.encodeToString(s.getBytes("UTF-8"), Base64.NO_WRAP);
+        } catch (Exception e) { return null; }
+    }
+
+    /** 按 URL 找它属于哪台机器，用那台机器的凭据 */
+    String authFor(String url) {
+        if (url == null) return null;
+        for (int i = 0; i < printers.size(); i++) {
+            JSONObject o = printers.get(i);
+            String h = o.optString("host", "");
+            if (h.length() > 0 && url.startsWith(h))
+                return basicAuth(o.optString("user", ""), o.optString("pass", ""));
+        }
+        JSONObject c = cur();
+        return c == null ? null : basicAuth(c.optString("user", ""), c.optString("pass", ""));
+    }
+
+    /** 统一出口：所有 HTTP（含摄像头 MJPG、gcode 下载）都从这里拿连接 */
+    HttpURLConnection open(String url) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        String a = authFor(url);
+        if (a != null) c.setRequestProperty("Authorization", a);
+        return c;
+    }
+
+    String httpFail(int code) {
+        if (code == 401) return "服务器要求账号密码，去设置页填写";
+        if (code == 403) return "账号或密码不正确";
+        return "HTTP " + code;
+    }
+
     // ---------- 摄像头数据 ----------
     JSONArray camsOf(JSONObject p) {
         if (p == null) return new JSONArray();
@@ -420,7 +459,30 @@ public class MainActivity extends Activity {
         et.setHint("http://地址:端口");
         et.setText("http://");
         c.addView(et);
-        c.addView(tv("只填到端口，不要带 / 后面的路径，也不要填 7125。", 11, SUB, false));
+        c.addView(tv("只填到端口：端口填机器转发出来的那个，不用带 / 后面的路径。", 11, SUB, false));
+        gap(10);
+        c.addView(tv("账号密码（服务器开了访问口令才用得上，可留空）", 12, SUB, false));
+        final EditText eu = input();
+        eu.setHint("用户名");
+        eu.setInputType(InputType.TYPE_CLASS_TEXT);
+        c.addView(eu);
+        final EditText ep = input();
+        ep.setHint("密码");
+        ep.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        c.addView(ep);
+        final CheckBox cbShow = new CheckBox(this);
+        cbShow.setText("显示密码");
+        cbShow.setTextSize(12);
+        cbShow.setTextColor(SUB);
+        cbShow.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                ep.setInputType(cbShow.isChecked()
+                        ? InputType.TYPE_CLASS_TEXT
+                        : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+                ep.setSelection(ep.getText().length());
+            }
+        });
+        c.addView(cbShow);
         addCard(c);
 
         Button b = btn("连接并进入", 0xFFFFFFFF, ACCENT, ACCENT);
@@ -428,25 +490,30 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 String host = normHost(et.getText().toString());
                 if (host.length() == 0) { toast("地址不能为空"); return; }
-                testThenEnter(host);
+                testThenEnter(host, eu.getText().toString().trim(), ep.getText().toString());
             }
         });
         content.addView(b);
     }
 
-    void testThenEnter(final String host) {
+    void testThenEnter(final String host, final String user, final String pass) {
         toast("正在连接…");
         new Thread(new Runnable() {
             public void run() {
                 boolean ok; String err = "";
-                try { ok = http(host + "/server/info", "GET").contains("result"); }
-                catch (Exception e) { ok = false; err = e.toString(); }
+                try { ok = probe(host, user, pass).contains("result"); }
+                catch (Exception e) { ok = false; err = e.toString().replace("java.lang.Exception: ", ""); }
                 final boolean fok = ok; final String ferr = err;
                 ui.post(new Runnable() {
                     public void run() {
                         if (!fok) { toast("连不上：" + ferr); return; }
                         JSONObject o = new JSONObject();
-                        try { o.put("name", "Arco"); o.put("host", host); } catch (Exception e) { }
+                        try {
+                            o.put("name", "Arco");
+                            o.put("host", host);
+                            o.put("user", user);
+                            o.put("pass", pass);
+                        } catch (Exception e) { }
                         printers.add(o);
                         idx = printers.size() - 1;
                         savePrefs();
@@ -456,6 +523,23 @@ public class MainActivity extends Activity {
                 });
             }
         }).start();
+    }
+
+    /** 用指定地址与凭据试连一次，返回 /server/info 正文 */
+    String probe(String host, String user, String pass) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(host + "/server/info").openConnection();
+        c.setConnectTimeout(5000);
+        c.setReadTimeout(9000);
+        c.setRequestProperty("Accept", "application/json");
+        String a = basicAuth(user, pass);
+        if (a != null) c.setRequestProperty("Authorization", a);
+        int code = c.getResponseCode();
+        if (code == 401) throw new Exception("口令没被接受：账号「" + user + "」、密码 " + (pass == null ? 0 : pass.length()) + " 位");
+        if (code >= 400) throw new Exception(httpFail(code));
+        InputStream is = c.getInputStream();
+        String s = readAll(is);
+        is.close();
+        return s;
     }
 
     // ---------- 设备页 ----------
@@ -1884,12 +1968,12 @@ public class MainActivity extends Activity {
     }
 
     String httpText(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection c = open(url);
         c.setConnectTimeout(8000);
         c.setReadTimeout(40000);
         c.setRequestProperty("Accept", "*/*");
         int code = c.getResponseCode();
-        if (code >= 400) throw new Exception("HTTP " + code);
+        if (code >= 400) throw new Exception(httpFail(code));
         BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
         StringBuilder sb = new StringBuilder();
         String l;
@@ -1920,7 +2004,21 @@ public class MainActivity extends Activity {
             u.setSingleLine(true);
             u.setEllipsize(TextUtils.TruncateAt.END);
             texts.addView(u);
+            String au = printers.get(i).optString("user", "");
+            if (au.length() > 0) {
+                TextView av = tv("账号 " + au + "　（访问口令已启用）", 11, ACCENT, false);
+                av.setSingleLine(true);
+                texts.addView(av);
+            }
             line.addView(texts, new LinearLayout.LayoutParams(0, -2, 1f));
+
+            TextView ed = tv("编辑", 12, SUB, true);
+            ed.setPadding(dp(10), dp(6), dp(10), dp(6));
+            ed.setBackground(bgd(CARD2, LINEC));
+            ed.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { editDialog(fi); }
+            });
+            line.addView(ed);
 
             TextView st = tv(i == idx ? "当前" : "切换", 12, i == idx ? ACCENT : SUB, true);
             st.setPadding(dp(10), dp(6), dp(10), dp(6));
@@ -2017,7 +2115,7 @@ public class MainActivity extends Activity {
         gap(6);
         LinearLayout info = card();
         info.addView(tv("说明", 13, SUB, false));
-        info.addView(tv("地址填网页端入口，含端口号。多台机器各填各的端口。\n摄像头地址留空时自动使用 /webcam 默认路径。", 12, SUB, false));
+        info.addView(tv("地址填网页端入口，只到端口：端口用机器转发出来的那个（frpc 里配的，比如 8808），不用带 / 后面的路径。多台机器各填各的端口。\n账号密码填服务器那层访问口令，留空表示不需要。服务器没开口令时留空即可。\n摄像头地址留空时自动使用 /webcam 默认路径，并沿用同一组凭据。", 12, SUB, false));
         addCard(info);
 
         gap(6);
@@ -2065,28 +2163,70 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    void addDialog() {
+    void addDialog() { printerDialog(-1); }
+
+    void editDialog(int i) { printerDialog(i); }
+
+    void printerDialog(final int edit) {
+        JSONObject old = (edit >= 0 && edit < printers.size()) ? printers.get(edit) : null;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(12), dp(20), 0);
         box.addView(tv("名称", 12, SUB, false));
         final EditText n1 = input();
         n1.setHint("客厅 Arco");
+        if (old != null) n1.setText(old.optString("name", ""));
         box.addView(n1);
         gap(10);
         box.addView(tv("地址", 12, SUB, false));
         final EditText n2 = input();
         n2.setHint("http://地址:端口");
-        n2.setText("http://");
+        n2.setText(old == null ? "http://" : old.optString("host", ""));
         box.addView(n2);
+        gap(10);
+        box.addView(tv("账号密码（服务器开了访问口令才用得上，可留空）", 12, SUB, false));
+        final EditText n4 = input();
+        n4.setHint("用户名");
+        n4.setInputType(InputType.TYPE_CLASS_TEXT);
+        if (old != null) n4.setText(old.optString("user", ""));
+        box.addView(n4);
+        final EditText n5 = input();
+        n5.setHint("密码");
+        n5.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        if (old != null) n5.setText(old.optString("pass", ""));
+        box.addView(n5);
         gap(10);
         box.addView(tv("摄像头地址（可留空）", 12, SUB, false));
         final EditText n3 = input();
         n3.setHint("留空即自动");
+        if (old != null) n3.setText(old.optString("cam", ""));
         box.addView(n3);
 
+        TextView test = tv("测试连接", 12, ACCENT, true);
+        test.setGravity(Gravity.CENTER);
+        test.setPadding(0, dp(10), 0, dp(6));
+        test.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final String host = normHost(n2.getText().toString());
+                if (host.length() == 0) { toast("地址不能为空"); return; }
+                final String u = n4.getText().toString().trim();
+                final String p = n5.getText().toString();
+                toast("正在连接…");
+                new Thread(new Runnable() {
+                    public void run() {
+                        String msg;
+                        try { probe(host, u, p); msg = "连通了"; }
+                        catch (Exception e) { msg = e.toString().replace("java.lang.Exception: ", ""); }
+                        final String fm = msg;
+                        ui.post(new Runnable() { public void run() { toast(fm); } });
+                    }
+                }).start();
+            }
+        });
+        box.addView(test);
+
         new AlertDialog.Builder(this)
-            .setTitle("添加打印机")
+            .setTitle(edit < 0 ? "添加打印机" : "编辑打印机")
             .setView(box)
             .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                 public void onClick(DialogInterface d, int w) {
@@ -2094,12 +2234,19 @@ public class MainActivity extends Activity {
                     String cam = normHost(n3.getText().toString());
                     if (host.length() == 0) { toast("地址不能为空"); return; }
                     try {
-                        JSONObject o = new JSONObject();
-                        o.put("name", n1.getText().toString().trim().length() == 0 ? "Arco" : n1.getText().toString().trim());
+                        JSONObject o = old == null ? new JSONObject() : new JSONObject(old.toString());
+                        String nm = n1.getText().toString().trim();
+                        o.put("name", nm.length() == 0 ? "Arco" : nm);
                         o.put("host", host);
-                        o.put("cam", cam);
-                        printers.add(o);
-                        idx = printers.size() - 1;
+                        o.put("user", n4.getText().toString().trim());
+                        o.put("pass", n5.getText().toString());
+                        if (cam.length() > 0) o.put("cam", cam); else o.remove("cam");
+                        if (old == null) {
+                            printers.add(o);
+                            idx = printers.size() - 1;
+                        } else {
+                            printers.set(edit, o);
+                        }
                         savePrefs();
                     } catch (Exception e) { }
                     nav.setVisibility(View.VISIBLE);
@@ -2303,14 +2450,14 @@ public class MainActivity extends Activity {
     }
 
     void streamLoop(String url, int ses) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection c = open(url);
         camConn = c;
         c.setConnectTimeout(5000);
         c.setReadTimeout(20000);
         c.setRequestProperty("Accept", "multipart/x-mixed-replace,image/jpeg");
         int code = c.getResponseCode();
         if (code >= 400) {
-            postCamStatus(code == 502 ? "摄像头服务没启动（502）" : ("HTTP " + code));
+            postCamStatus(code == 502 ? "摄像头服务没启动（502）" : httpFail(code));
             camFailTick();
             c.disconnect();
             if (camConn == c) camConn = null;
@@ -2349,12 +2496,12 @@ public class MainActivity extends Activity {
     }
 
     byte[] download(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection c = open(url);
         c.setConnectTimeout(5000);
         c.setReadTimeout(8000);
         c.setRequestProperty("Cache-Control", "no-cache");
         int code = c.getResponseCode();
-        if (code >= 400) throw new Exception("HTTP " + code);
+        if (code >= 400) throw new Exception(httpFail(code));
         InputStream in = c.getInputStream();
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         byte[] b = new byte[4096];
@@ -2821,12 +2968,12 @@ public class MainActivity extends Activity {
     }
 
     String httpRange(String url, String range) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection c = open(url);
         c.setConnectTimeout(6000);
         c.setReadTimeout(10000);
         c.setRequestProperty("Range", range);
         int code = c.getResponseCode();
-        if (code >= 400) throw new Exception("HTTP " + code);
+        if (code >= 400) throw new Exception(httpFail(code));
         InputStream in = c.getInputStream();
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];
@@ -3269,21 +3416,21 @@ public class MainActivity extends Activity {
 
     // ---------- 网络 ----------
     String http(String url, String method) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection c = open(url);
         c.setConnectTimeout(5000);
         c.setReadTimeout(9000);
         c.setRequestMethod(method);
         c.setRequestProperty("Accept", "application/json");
         int code = c.getResponseCode();
         InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
-        if (is == null) throw new Exception("HTTP " + code);
+        if (is == null) throw new Exception(httpFail(code));
         String s = readAll(is);
         if (code >= 400) throw new Exception(errMsg(s, code));
         return s;
     }
 
     String httpPost(String url, String json) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection c = open(url);
         c.setConnectTimeout(5000);
         c.setReadTimeout(9000);
         c.setRequestMethod("POST");
@@ -3317,7 +3464,7 @@ public class MainActivity extends Activity {
             if (e != null && e.has("message")) return e.optString("message");
             if (o.has("result")) return o.optString("result");
         } catch (Exception ignored) { }
-        return "HTTP " + code;
+        return httpFail(code);
     }
 
     // ---------- 小组件 ----------
