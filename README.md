@@ -2,7 +2,7 @@
 
 > 普罗森 Arco 的原生安卓远程控制 App。用一台便宜的云服务器做 frp 反向隧道，手机在任何地方都能看进度、看摄像头、点动、换料、调 Z 偏移。
 
-**包名** `com.arco.handy` ｜ **版本** 1.2.4（versionCode 49）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
+**包名** `com.arco.handy` ｜ **版本** 1.2.5（versionCode 50）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
 
 不是 WebView 套壳，也不是把 Fluidd 塞进网页壳里：界面、状态环、床网热力图、进退料流程全部是原生实现，直接走 Moonraker 的 HTTP API。
 
@@ -61,9 +61,9 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 app/
 ├── AndroidManifest.xml                  # 版本号、权限、Activity 声明
 ├── build.sh                             # aapt2 → javac → d8 → 打包 → 签名
-├── src/com/arco/handy/MainActivity.java # 全部界面与逻辑，约 3700 行单文件
+├── src/com/arco/handy/MainActivity.java # 全部界面与逻辑，约 4000 行单文件
 └── res/                                 # 图标、字符串、主题图
-dist/ARCO3D-1.2.4.apk                    # 编译好的成品
+dist/ARCO3D-1.2.5.apk                    # 编译好的成品
 ```
 
 单个 Activity 承载 5 个页面（设备 / 控制 / 调平 / 设置 / 打印详情），UI 全部用代码构建，没有 XML 布局，因此改动界面就是改 `MainActivity.java` 里的 `buildXxxCard()` 之类的方法。
@@ -72,10 +72,11 @@ dist/ARCO3D-1.2.4.apk                    # 编译好的成品
 
 ## 安装
 
-1. 下载 [`dist/ARCO3D-1.2.4.apk`](dist/ARCO3D-1.2.4.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。
+1. 下载 [`dist/ARCO3D-1.2.5.apk`](dist/ARCO3D-1.2.5.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。
 2. 手机允许「安装未知来源应用」，装完打开。
 3. 首次启动填服务器地址：`http://<你的服务器IP>:8808`（后面不要带斜杠）。
-4. 保存后回到设备页，能看到温度与进度就说明通了。
+4. 服务器如果加了访问口令（Nginx Basic Auth），同一页把账号、密码也填上；没加就留空。
+5. 保存后回到设备页，能看到温度与进度就说明通了。
 
 > APK 是自签名（keystore 固定不变），后续版本可以直接覆盖升级。由于没有上架应用商店，也不会通过 Google Play 更新。
 
