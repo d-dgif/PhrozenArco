@@ -16,6 +16,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.util.Base64;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -47,6 +48,8 @@ public class PrintService extends Service {
     static class M {
         String name;
         String host;
+        String user = "";
+        String pass = "";
         String lastText = "";
         int lastPct = -1;
         boolean doneShown = false;
@@ -138,6 +141,8 @@ public class PrintService extends Service {
                         list.add(m);
                     }
                     m.name = n;
+                    m.user = o.optString("user", "");
+                    m.pass = o.optString("pass", "");
                 }
                 for (int i = list.size() - 1; i >= 0; i--) {
                     if (!seen.contains(list.get(i).host)) {
@@ -348,13 +353,31 @@ public class PrintService extends Service {
         return b.build();
     }
 
+    /** 这台机器配了访问口令就带上 Basic 头；后台通知也要过鉴权，否则锁屏后直接停更 */
+    String authFor(String url) {
+        try {
+            synchronized (list) {
+                for (M m : list) {
+                    if (m.host.length() > 0 && url.startsWith(m.host) && m.user.length() > 0)
+                        return "Basic " + Base64.encodeToString((m.user + ":" + m.pass).getBytes("UTF-8"),
+                                Base64.NO_WRAP);
+                }
+            }
+        } catch (Exception ignore) { }
+        return null;
+    }
+
     String http(String url) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(3000);
         c.setReadTimeout(6000);
         c.setRequestProperty("Accept", "application/json");
         c.setRequestProperty("Connection", "close");
+        String a = authFor(url);
+        if (a != null) c.setRequestProperty("Authorization", a);
         int code = c.getResponseCode();
+        if (code == 401) throw new Exception("需要账号密码");
+        if (code == 403) throw new Exception("账号密码不对");
         if (code >= 400) throw new Exception("HTTP " + code);
         BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
         StringBuilder sb = new StringBuilder();
