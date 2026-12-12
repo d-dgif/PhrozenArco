@@ -110,6 +110,8 @@ remote_port = 8808
 
 `systemctl enable --now frps` 之后，外网访问 `http://服务器IP:8808` 就是 Fluidd，App 填同一个地址即可。
 
+端口裸奔毕竟不安全：想看怎么用域名 + Nginx 口令把它收起来（对外只留 80，8808 关掉），见 [docs/frp-deploy.md 的「给远程访问加密码」一节](docs/frp-deploy.md#给远程访问加密码宝塔-nginx-前置)。
+
 ---
 
 ## 常见问题
