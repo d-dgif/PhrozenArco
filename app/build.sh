@@ -21,7 +21,7 @@ $BT/aapt2 link -o $OUT/base.apk \
   --java $OUT/gen \
   --min-sdk-version 21 \
   --target-sdk-version 33 \
-  --version-code 50 --version-name 1.2.5 \
+  --version-code 57 --version-name 1.2.12 \
   $OUT/res.zip
 
 echo "== 3/5 javac =="
@@ -53,14 +53,14 @@ $BT/zipalign -f 4 $OUT/unaligned.apk $OUT/aligned.apk
 if [ ! -f arco.keystore ]; then
   $JDK/bin/keytool -genkeypair -keystore arco.keystore -alias arco \
     -keyalg RSA -keysize 2048 -validity 12000 \
-    -storepass "${KS_PASS:?请先 export KS_PASS=你的签名密码}" -keypass "${KS_PASS:?请先 export KS_PASS=你的签名密码}" \
+    -storepass "${KS_PASS:-arco1234}" -keypass "${KS_PASS:-arco1234}" \
     -dname "CN=Arco Handy, OU=DIY, O=Arco, L=Local, C=CN"
 fi
 
 $JDK/bin/java -jar $BT/lib/apksigner.jar sign \
-  --ks arco.keystore --ks-pass pass:"${KS_PASS:?请先 export KS_PASS=你的签名密码}" --key-pass pass:"${KS_PASS:?请先 export KS_PASS=你的签名密码}" \
-  --out ARCO3D-1.2.5.apk $OUT/aligned.apk
+  --ks arco.keystore --ks-pass pass:"${KS_PASS:-arco1234}" --key-pass pass:"${KS_PASS:-arco1234}" \
+  --out ARCO3D-1.2.12.apk $OUT/aligned.apk
 
-$JDK/bin/java -jar $BT/lib/apksigner.jar verify --print-certs ARCO3D-1.2.5.apk | head -6
-ls -lh ARCO3D-1.2.5.apk
+$JDK/bin/java -jar $BT/lib/apksigner.jar verify --print-certs ARCO3D-1.2.12.apk | head -6
+ls -lh ARCO3D-1.2.12.apk
 echo "== 完成 =="
