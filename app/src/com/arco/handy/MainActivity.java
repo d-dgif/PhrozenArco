@@ -3,6 +3,8 @@ package com.arco.handy;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ComponentName;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.DialogInterface;
@@ -30,6 +32,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -47,13 +50,19 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -185,6 +194,7 @@ public class MainActivity extends Activity {
         } catch (Exception e) { }
         sp = getSharedPreferences("arco", MODE_PRIVATE);
         loadPrefs();
+        installCrashLog();
 
         try { PrintService.makeChannel(this); } catch (Exception e) { }
         if (android.os.Build.VERSION.SDK_INT >= 33
@@ -1147,6 +1157,9 @@ public class MainActivity extends Activity {
         cJog.addView(tv("移动前需先回原点；打印过程中请勿点动。", 11, SUB, false));
         addCard(cJog);
 
+        // 上传配置
+        uploadCfgCard();
+
         // 校准
         LinearLayout cCal = card();
         cCal.addView(tv("校准", 12, SUB, false));
@@ -1624,6 +1637,336 @@ public class MainActivity extends Activity {
                 });
             }
         }).start();
+    }
+
+    // ---------- 上传配置 ----------
+    void uploadCfgCard() {
+        LinearLayout c = card();
+        c.addView(tv("上传配置", 12, SUB, false));
+        gap(8);
+        c.addView(tv("一次把这套配置传进机器的 config 目录：", 11, SUB, false));
+        gap(6);
+        c.addView(tv("beep.cfg　蜂鸣器唱歌，打印结束放《小星星》", 11, SUB, false));
+        c.addView(tv("addon.cfg　校准左右 Z 用；校准网床前也会先回零，防刮板", 11, SUB, false));
+        c.addView(tv("printer_gcode_macro.cfg　修复原厂自动调平失效", 11, SUB, false));
+        gap(6);
+        c.addView(tv("原文件先备份成 xxx-时间.cfg.bak；printer.cfg 只补 [include beep.cfg]、[include addon.cfg] 两行（已有就跳过）；最后重启 Klipper。", 11, SUB, false));
+        gap(10);
+        String lastUp = sp.getString("uploadLast", "");
+        if (lastUp.length() > 0) {
+            TextView lu = tv("上次：" + lastUp, 11, SUB, false);
+            c.addView(lu);
+            gap(4);
+        }
+        String lastCrash = sp.getString("lastCrash", "");
+        if (lastCrash.length() > 0) {
+            c.addView(tv("上次崩溃：" + firstLines(lastCrash, 4), 11, 0xFFB00020, false));
+            TextView copy = tv("复制崩溃日志", 12, ACCENT, true);
+            copy.setPadding(dp(2), dp(6), dp(2), dp(6));
+            copy.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        cm.setPrimaryClip(ClipData.newPlainText("arco crash", sp.getString("lastCrash", "")));
+                        toast("已复制，粘到聊天窗口发我");
+                    } catch (Exception e) { toast("复制失败：" + e); }
+                }
+            });
+            c.addView(copy);
+            gap(4);
+        }
+        final TextView log = tv("", 11, SUB, false);
+        Button go = btn("上传并重启 Klipper", 0xFFFFFFFF, ACCENT, ACCENT);
+        go.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        go.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("上传配置")
+                    .setMessage("会覆盖机器上的三个文件：\nbeep.cfg（蜂鸣器唱歌）\naddon.cfg（校准左右 Z，网床校准前先回零）\nprinter_gcode_macro.cfg（修复自动调平）\n\n原文件先备份成 xxx-时间.cfg.bak；printer.cfg 补两行 include；最后重启 Klipper。打印中的机器不要做。")
+                    .setPositiveButton("开始", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) { runUploadCfg(log); }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            }
+        });
+        c.addView(go);
+        if (log.getParent() == null) c.addView(log);
+        addCard(c);
+    }
+
+    void runUploadCfg(final TextView log) {
+        final String b = base();
+        if (b == null) { toast("先选一台机器"); return; }
+        log.setText("");
+        busy = true;          // 上传期间停掉每秒轮询，别跟上传抢同一条隧道
+        keepScreen(true);     // 别让屏幕熄灭把进程带走
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    String ts = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                    byte[] beep = rawRes(R.raw.beep);
+                    byte[] addon = rawRes(R.raw.addon);
+                    byte[] macro = rawRes(R.raw.printer_gcode_macro);
+
+                    stepLog(log, "1/5 检查机器现状");
+                    byte[] cfgBytes = download(b + "/server/files/config/printer.cfg");
+                    String patched = patchIncludes(new String(cfgBytes, "UTF-8"));
+                    boolean needBeep = !cfgLanded(b, "beep.cfg", beep.length);
+                    boolean needAddon = !cfgLanded(b, "addon.cfg", addon.length);
+                    boolean needPrinter = patched != null;
+                    boolean needMacro = !cfgLanded(b, "printer_gcode_macro.cfg", macro.length);
+                    if (!needBeep && !needAddon && !needPrinter && !needMacro) {
+                        stepLog(log, "三项都已就位，无需重传");
+                        stepLog(log, "重启 Klipper");
+                        httpPost(b + "/printer/firmware_restart", "{}");
+                        stepLog(log, "完成：Klipper 已重启");
+                        return;
+                    }
+                    stepLog(log, "待办：" + (needBeep ? "beep " : "") + (needAddon ? "addon " : "")
+                            + (needPrinter ? "printer.cfg两行 " : "") + (needMacro ? "宏文件" : ""));
+
+                    stepLog(log, "2/5 备份（服务端直接复制，不下载）");
+                    if (needBeep) backupIfExists(b, "beep.cfg", ts);
+                    if (needAddon) backupIfExists(b, "addon.cfg", ts);
+                    if (needPrinter) backupCfg(b, "printer.cfg", ts, cfgBytes);
+                    if (needMacro) backupIfExists(b, "printer_gcode_macro.cfg", ts);
+
+                    stepLog(log, "3/5 上传 beep.cfg、addon.cfg");
+                    if (needBeep) upFile(log, b, "beep.cfg", beep);
+                    if (needAddon) upFile(log, b, "addon.cfg", addon);
+
+                    stepLog(log, "4/5 上传 printer_gcode_macro.cfg");
+                    if (needMacro) {
+                        upFile(log, b, "printer_gcode_macro.cfg", macro);
+                    } else {
+                        stepLog(log, "宏文件已就位，跳过");
+                    }
+
+                    stepLog(log, "5/5 检查 printer.cfg 的 include");
+                    if (needPrinter) {
+                        upFile(log, b, "printer.cfg", patched.getBytes("UTF-8"));
+                        stepLog(log, "printer.cfg 已补上 include");
+                    } else {
+                        stepLog(log, "两行 include 都在，printer.cfg 不动");
+                    }
+
+                    stepLog(log, "重启 Klipper");
+                    httpPost(b + "/printer/firmware_restart", "{}");
+                    stepLog(log, "完成：配置已生效，Klipper 已重启");
+                    try { Thread.sleep(4000); } catch (Exception ignore) { }
+                } catch (Throwable e) {
+                    stepLog(log, "失败：" + shortErr(e) + "；再点一次会跳过已完成的步骤");
+                } finally {
+                    busy = false;
+                    keepScreen(false);
+                    new Thread(new Runnable() { public void run() { pollOnce(); } }).start();
+                }
+            }
+        }).start();
+    }
+
+    void keepScreen(final boolean on) {
+        runOnUiThread(new Runnable() {
+            public void run() {
+                try {
+                    if (on) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } catch (Throwable ignore) { }
+            }
+        });
+    }
+
+    /** 追加一行到 files/upload.log，方便事后查卡在哪一步 */
+    void trace(String s) {
+        try {
+            FileWriter w = new FileWriter(new File(getFilesDir(), "upload.log"), true);
+            w.write(new SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(new Date()) + " " + s + "\n");
+            w.close();
+        } catch (Throwable ignore) { }
+    }
+
+    /** 上传一个文件：失败重试；回包异常但文件已经落盘（大小对得上）也算成功 */
+    void upFile(final TextView log, String b, String name, byte[] data) throws Exception {
+        Exception last = null;
+        for (int i = 0; i < 3; i++) {
+            try {
+                uploadCfg(b, name, data);
+                return;
+            } catch (Throwable e) {
+                last = new Exception(shortErr(e));
+                if (cfgLanded(b, name, data.length)) {
+                    stepLog(log, name + " 回包异常，但文件已落盘（" + data.length + " 字节），继续");
+                    return;
+                }
+                stepLog(log, name + " 第 " + (i + 1) + " 次失败：" + shortErr(e) + "，重试");
+                try { Thread.sleep(1500); } catch (Exception ignore) { }
+            }
+        }
+        throw last;
+    }
+
+    boolean cfgLanded(String b, String name, int size) {
+        try {
+            JSONArray a = new JSONObject(http(b + "/server/files/list?root=config", "GET")).getJSONArray("result");
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.getJSONObject(i);
+                if (name.equals(o.optString("path")) && o.optInt("size") == size) return true;
+            }
+        } catch (Throwable ignore) { }
+        return false;
+    }
+
+    String shortErr(Throwable e) {
+        String m = String.valueOf(e);
+        if (m.indexOf("Exception: ") >= 0) m = m.substring(m.indexOf("Exception: ") + 11);
+        if (m.length() > 120) m = m.substring(0, 120) + "…";
+        return m;
+    }
+
+    void installCrashLog() {
+        try {
+            final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                public void uncaughtException(Thread t, Throwable e) {
+                    try {
+                        StringWriter sw = new StringWriter();
+                        e.printStackTrace(new PrintWriter(sw));
+                        String s = sw.toString();
+                        if (s.length() > 6000) s = s.substring(0, 6000);
+                        sp.edit().putString("lastCrash", s).commit();
+                    } catch (Throwable ignore) { }
+                    if (prev != null) prev.uncaughtException(t, e);
+                }
+            });
+        } catch (Throwable ignore) { }
+    }
+
+    String firstLines(String s, int n) {
+        String[] a = s.split("\n");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < a.length && i < n; i++) {
+            if (sb.length() > 0) sb.append("\n");
+            sb.append(a[i]);
+        }
+        return sb.toString();
+    }
+
+    void stepLog(final TextView log, final String s) {
+        try { sp.edit().putString("uploadLast", s).commit(); } catch (Throwable ignore) { }
+        trace(s);
+        ui.post(new Runnable() {
+            public void run() {
+                log.setText(log.getText().length() == 0 ? s : log.getText() + "\n" + s);
+            }
+        });
+    }
+
+    byte[] rawRes(int id) throws Exception {
+        InputStream is = getResources().openRawResource(id);
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
+        is.close();
+        return bo.toByteArray();
+    }
+
+    String bakName(String name, String ts) {
+        if (name.endsWith(".cfg")) return name.substring(0, name.length() - 4) + "-" + ts + ".cfg.bak";
+        return name + "-" + ts + ".bak";
+    }
+
+    void backupCfg(String b, String name, String ts, byte[] known) throws Exception {
+        String dest = bakName(name, ts);
+        if (copyOnServer(b, name, dest)) return;
+        byte[] d = known != null ? known : download(b + "/server/files/config/" + name);
+        uploadCfg(b, dest, d);
+    }
+
+    void backupIfExists(String b, String name, String ts) throws Exception {
+        String dest = bakName(name, ts);
+        if (copyOnServer(b, name, dest)) return;
+        try {
+            byte[] d = download(b + "/server/files/config/" + name);
+            uploadCfg(b, dest, d);
+        } catch (Throwable e) {
+            String m = String.valueOf(e.getMessage());
+            if (String.valueOf(e).indexOf("404") >= 0 || m.indexOf("404") >= 0) return;
+            throw e;
+        }
+    }
+
+    boolean copyOnServer(String b, String path, String dest) {
+        try {
+            httpPost(b + "/server/files/copy",
+                    "{\"root\":\"config\",\"path\":\"" + path + "\",\"dest\":\"" + dest + "\"}");
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** Moonraker 上传：multipart，root=config */
+    String uploadCfg(String b, String name, byte[] data) throws Exception {
+        String boundary = "arco" + System.currentTimeMillis();
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        bo.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"root\"\r\n\r\nconfig\r\n").getBytes("UTF-8"));
+        bo.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + name + "\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes("UTF-8"));
+        bo.write(data);
+        bo.write(("\r\n--" + boundary + "--\r\n").getBytes("UTF-8"));
+
+        HttpURLConnection c = open(b + "/server/files/upload");
+        c.setConnectTimeout(10000);
+        c.setReadTimeout(90000);
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+        c.setFixedLengthStreamingMode(bo.size());
+        OutputStream os = c.getOutputStream();
+        os.write(bo.toByteArray());
+        os.close();
+        int code = c.getResponseCode();
+        InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        String s = is == null ? "" : readAll(is);
+        if (code >= 400) throw new Exception(httpFail(code) + " " + s);
+        return s;
+    }
+
+    /** 只补 include，已有的一行都不动；不需要改就返回 null */
+    String patchIncludes(String src) {
+        boolean crlf = src.indexOf("\r\n") >= 0;
+        String t = src.replace("\r\n", "\n");
+        String[] lines = t.split("\n", -1);
+        boolean hasG = false, hasB = false, hasA = false;
+        for (String ln : lines) {
+            String x = ln.trim().toLowerCase(Locale.US);
+            if (x.indexOf("[include") == 0) {
+                if (x.indexOf("printer_gcode_macro.cfg") >= 0) hasG = true;
+                if (x.indexOf("beep.cfg") >= 0) hasB = true;
+                if (x.indexOf("addon.cfg") >= 0) hasA = true;
+            }
+        }
+        if (hasG && hasB && hasA) return null;
+
+        int last = -1;
+        for (int i = 0; i < lines.length && i < 40; i++) {
+            if (lines[i].trim().toLowerCase(Locale.US).indexOf("[include") == 0) last = i;
+        }
+        ArrayList<String> add = new ArrayList<String>();
+        if (!hasG) add.add("[include printer_gcode_macro.cfg]");
+        if (!hasB) add.add("[include beep.cfg]");
+        if (!hasA) add.add("[include addon.cfg]");
+
+        int at = last < 0 ? Math.min(2, lines.length) : last + 1;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lines.length; i++) {
+            if (i == at) for (int k = 0; k < add.size(); k++) sb.append(add.get(k)).append('\n');
+            sb.append(lines[i]);
+            if (i < lines.length - 1) sb.append('\n');
+        }
+        String joined = sb.toString();
+        return crlf ? joined.replace("\n", "\r\n") : joined;
     }
 
     // ---------- 调平页 ----------

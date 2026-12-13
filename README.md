@@ -2,7 +2,7 @@
 
 > 普罗森 Arco 的原生安卓远程控制 App。用一台便宜的云服务器做 frp 反向隧道，手机在任何地方都能看进度、看摄像头、点动、换料、调 Z 偏移。
 
-**包名** `com.arco.handy` ｜ **版本** 1.2.5（versionCode 50）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
+**包名** `com.arco.handy` ｜ **版本** 1.2.12（versionCode 57）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
 
 不是 WebView 套壳，也不是把 Fluidd 塞进网页壳里：界面、状态环、床网热力图、进退料流程全部是原生实现，直接走 Moonraker 的 HTTP API。
 
@@ -50,6 +50,7 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 | 完成提醒 | 打印完成 / 取消 / 出错时单独用高优先级通知提醒（提示音 + 震动）；通知自带「知道了」按钮，设备页也有同名按钮，点过后同一次任务不再重复提醒，下一次任务照常提醒 |
 | 机型适配 | 设置页按本机品牌跳转对应「自启动 / 后台运行」页（小米、华为、荣耀、OPPO、一加、realme、vivo、iQOO、魅族、三星、华硕、联想、摩托罗拉），匹配不到自动退到应用信息页 |
 | 灯光 | 一键开关机箱灯，自动识别 `TOGGLE_LIGHT` 宏或 `output_pin` / `neopixel` |
+| 上传配置 | 控制页一键把 `beep.cfg`、`addon.cfg`、`printer_gcode_macro.cfg` 传进机器 `printer_data/config`：先按 `<名>-YYYYMMDD_HHMMSS.cfg.bak` 备份原文件，只补 `printer.cfg` 缺的 `[include beep.cfg]` / `[include addon.cfg]`（已有就跳过），最后重启 Klipper；断点续传，中断后再点一次会跳过已完成的部分 |
 | 摄像头管理 | 每台机器可增删多路摄像头地址，连不上可一键重启 `crowsnest`，连续失败 3 次自动重启 |
 
 ---
@@ -63,7 +64,7 @@ app/
 ├── build.sh                             # aapt2 → javac → d8 → 打包 → 签名
 ├── src/com/arco/handy/MainActivity.java # 全部界面与逻辑，约 4000 行单文件
 └── res/                                 # 图标、字符串、主题图
-dist/ARCO3D-1.2.5.apk                    # 编译好的成品
+dist/ARCO3D-1.2.12.apk                   # 编译好的成品
 ```
 
 单个 Activity 承载 5 个页面（设备 / 控制 / 调平 / 设置 / 打印详情），UI 全部用代码构建，没有 XML 布局，因此改动界面就是改 `MainActivity.java` 里的 `buildXxxCard()` 之类的方法。
@@ -72,7 +73,7 @@ dist/ARCO3D-1.2.5.apk                    # 编译好的成品
 
 ## 安装
 
-1. 下载 [`dist/ARCO3D-1.2.5.apk`](dist/ARCO3D-1.2.5.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。
+1. 下载 [`dist/ARCO3D-1.2.12.apk`](dist/ARCO3D-1.2.12.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。
 2. 手机允许「安装未知来源应用」，装完打开。
 3. 首次启动填服务器地址：`http://<你的服务器IP>:8808`（后面不要带斜杠）。
 4. 服务器如果加了访问口令（Nginx Basic Auth），同一页把账号、密码也填上；没加就留空。
@@ -81,6 +82,33 @@ dist/ARCO3D-1.2.5.apk                    # 编译好的成品
 > APK 是自签名（keystore 固定不变），后续版本可以直接覆盖升级。由于没有上架应用商店，也不会通过 Google Play 更新。
 
 ---
+
+## 一键上传配置
+
+控制页「点动」和「校准」之间有一张 **上传配置** 卡片，用来给一台新机器（或刷回原厂固件后）一次补齐三份配置：
+
+| 文件 | 用途 |
+| --- | --- |
+| `beep.cfg` | 驱动主板蜂鸣器唱歌，打印结束放《小星星》 |
+| `addon.cfg` | 左右 Z 双电机校准；缺了它机器上的自动左右 Z 校准用不了。校准网床前会先回零，防刮板 |
+| `printer_gcode_macro.cfg` | 修复原厂自动调平失效的问题 |
+
+点一次按钮，App 会按下面的顺序做完这五步，并在卡片上逐步打印进度：
+
+1. **检查现状**：拉一遍 `printer.cfg` 和 `config` 目录清单，判断哪些文件已经就位（大小一致即视为已就位）
+2. **备份**：`printer.cfg` 以及将被覆盖的文件都复制一份成 `<名>-YYYYMMDD_HHMMSS.cfg.bak`（服务端直接复制，不下载再上传）
+3. **上传** `beep.cfg`、`addon.cfg`
+4. **上传** `printer_gcode_macro.cfg`
+5. **补 include 并重启**：只在缺少时插入，位置紧跟在最后一行 `[include …]` 之后——原厂 `printer.cfg` 上结果正好是第 5 行 `[include beep.cfg]`、第 6 行 `[include addon.cfg]`；最后 `POST /printer/firmware_restart`
+
+几个刻意的设计：
+
+- **顺序是「先落文件、后改配置」**。中途任何一步断掉，机器都还处在能正常启动的状态，不会出现「`printer.cfg` 引用了不存在的文件」这种起不来机器的情况
+- **断点续传**：每次点击都先核对机器现状，已经完成的步骤直接跳过。所以上传到一半 App 崩了、或者网断了，重新打开再点一次就能接着做完
+- **回包异常但文件已落盘也算成功**：部分 frp 隧道在传 75 KB 的宏文件时会先写完再返回 502，App 会去 `files/list` 核对文件大小，对得上就继续下一步，不再中途放弃
+- 上传期间暂停每秒的状态轮询、屏幕保持常亮，避免和上传抢同一条隧道
+
+详细步骤、备份回滚方式和常见问题见 [docs/upload-config.md](docs/upload-config.md)。
 
 ## 远程访问（frp 隧道）
 
