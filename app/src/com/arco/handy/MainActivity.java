@@ -2478,6 +2478,34 @@ public class MainActivity extends Activity {
         qrTip.setPadding(0, dp(8), 0, 0);
         qrCard.addView(qrTip);
         addCard(qrCard);
+
+        gap(6);
+        LinearLayout repoCard = card();
+        LinearLayout rpRow = new LinearLayout(this);
+        rpRow.setOrientation(LinearLayout.HORIZONTAL);
+        rpRow.setGravity(Gravity.CENTER_VERTICAL);
+        rpRow.addView(tv("GitHub 仓库", 13, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        rpRow.addView(tv("打开 ↗", 12, ACCENT, true));
+        repoCard.addView(rpRow);
+        TextView repoUrl = tv("github.com/d-dgif/PhrozenArco", 11, SUB, false);
+        repoCard.addView(repoUrl);
+        repoCard.addView(tv("源码、更新记录和 frp 隧道部署文档都在里面，装新版本前可以先看一眼更新记录。", 11, SUB, false));
+        repoCard.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { openRepo(); }
+        });
+        addCard(repoCard);
+    }
+
+    static final String REPO_URL = "https://github.com/d-dgif/PhrozenArco";
+
+    void openRepo() {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable e) {
+            toast("没有可用的浏览器");
+        }
     }
 
     void loadStats() {
