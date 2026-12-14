@@ -4,6 +4,8 @@
 
 **包名** `com.arco.handy` ｜ **版本** 1.2.12（versionCode 57）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
 
+**切片版 1.3.1**（versionCode 59，内置本地切片器）在分支 [`slicer-1.3.1`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.1/arco3d-1.3.1) 上，成品见 [Releases v1.3.1](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.1)。用户在用的仍是这份主程序，两条线并存。
+
 不是 WebView 套壳，也不是把 Fluidd 塞进网页壳里：界面、状态环、床网热力图、进退料流程全部是原生实现，直接走 Moonraker 的 HTTP API。
 
 ---
@@ -56,6 +58,24 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 ---
 
 
+## 切片（1.3.1）
+
+1.3.1 在 1.2.12 上加了第 5 个页签「切片」（位于「调平」右边），**切片全程在手机上算**，不联网、不依赖电脑：复用 Orca 的 `libslic3r` arm64 内核，直接输出 G-code 并推到打印机。
+
+| 能力 | 说明 |
+| --- | --- |
+| 导入 | STL / OBJ / 3MF；支持 Bambu Studio 2.x、Orca 保存的工程包（zip 中央目录读法，旧版会报「没找到模型数据」） |
+| 多盘工程 | 读 `Metadata/model_settings.config` 的盘号，导入时选「第 N 盘 / 全部」，选完自动摆盘 |
+| 摆盘 | 货架式自动排布、手指拖动挪件、双指缩放旋转平移、六面选底、按连通块拆分零件 |
+| 预览 | 走线按可用堆动态预算（300 万–1200 万段）**满盘不截断**，外墙/内墙/顶底/支撑 100% 保留；实体预览按 Z 渐变、可切层、支撑单独成绿色带 |
+| 参数 | 519 项 Orca 参数全中文，按 Orca 页序分八大批签，支持搜索与单项恢复 |
+| 耗材 | 12 档（PLA / 丝绸 PLA / PETG / ABS / ASA / TPU / PA / PC / 碳纤 PLA / 碳纤 PETG / PVA / 原厂 PLA） |
+| 推送 | 复用主程序已配好的打印机地址，切片完直接 `POST /server/files/upload` + `print/start` |
+
+体积校验：内核里 `printable_height` 默认写死 100mm 且改配置键无效，1.3.1 的做法是校验报错时回收它已经写好的 `failedGcode` 文件——属于绕过而非根治，内核某次不产出文件就会回到原报错。
+
+切片版是独立的 Gradle 工程（`arco3d-1.3.1/`，需要 JDK 17 + Android SDK 34 + Gradle 8.7，`minSdk 26 / targetSdk 34`），编译步骤和内核说明见 [arco3d-1.3.1/README.md](https://github.com/d-dgif/PhrozenArco/blob/slicer-1.3.1/arco3d-1.3.1/README.md)。
+
 ## 源码
 
 ```
@@ -71,9 +91,11 @@ dist/ARCO3D-1.2.12.apk                   # 编译好的成品
 
 编译方式、依赖和踩坑见 [app/README.md](app/README.md)。**仓库不含 keystore**，自己编译出来的包签名不同，装不到已经装了官方版的手机上。
 
+带切片器的 1.3.1 另起一套 Gradle 工程，放在分支 `slicer-1.3.1` 的 `arco3d-1.3.1/` 目录下，不覆盖根目录这套脚本，两条线互不影响。
+
 ## 安装
 
-1. 下载 [`dist/ARCO3D-1.2.12.apk`](dist/ARCO3D-1.2.12.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。
+1. 下载 [`dist/ARCO3D-1.2.12.apk`](dist/ARCO3D-1.2.12.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。要带切片功能的，下 [v1.3.1 的 APK](https://github.com/d-dgif/PhrozenArco/releases/download/v1.3.1/ARCO3D-1.3.1.apk)，签名相同可覆盖升级、配置不丢。
 2. 手机允许「安装未知来源应用」，装完打开。
 3. 首次启动填服务器地址：`http://<你的服务器IP>:8808`（后面不要带斜杠）。
 4. 服务器如果加了访问口令（Nginx Basic Auth），同一页把账号、密码也填上；没加就留空。

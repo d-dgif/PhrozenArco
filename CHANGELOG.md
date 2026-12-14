@@ -1,5 +1,53 @@
 # 更新记录
 
+## v1.3.1（versionCode 59）· 内置切片器
+
+> 分支 `slicer-1.3.1`，成品见 [Releases v1.3.1](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.1)。1.2.12 的功能全部保留，本版只做加法。
+
+**并入主程序**
+
+- 新增第 5 个页签「切片」，位置在「调平」右边：设备 / 控制 / 调平 / 切片 / 设置
+- `MainActivity` 改继承 `ComponentActivity`，`ComposeView` 挂在同一个 Activity 里，不跳新页面；进切片页自动停摄像头、停轮询、停网格
+- 切片页直接复用主程序 `arco` 配置里的 `printers` / `idx` 取 `host`，不用重复填地址；推送失败才提示「先在首页添加打印机」
+- 包名不变、签名不变，可覆盖 1.2.12 升级，配置与偏好保留
+
+**模型导入**
+
+- 3MF 改走 zip 中央目录（`ZipFile`，先落临时文件）：Bambu Studio 2.x / Orca 新版写的「STORED + 数据描述符」条目会让 `ZipInputStream` 直接抛异常、误报「3MF 里没找到模型数据」，现在正常；旧办法保留兜底
+- 支持「组件引用子文件」：主文件只有 `<component p:path=...>`，几何在 `3D/Objects/object_N.model`，按 build 变换拼回真实位置
+- 多盘工程识别：读 `Metadata/model_settings.config` 的盘号，导入时选「第 N 盘 / 全部」
+- 每个 build 根对象、OBJ 的每个 `o/g` 组都是独立对象；自动摆盘装不进 300×300 就整盘等比缩小重排
+- 拆分：顶点 0.01mm 焊接后并查集，按连通块拆件，解决远处小碎块把主体顶到悬空
+
+**预览**
+
+- 走线：每段挤出一个 0.44mm 宽面片实例，坐标压成 0.01mm 的 short（每段 16 字节）
+- 满盘不截断：按可用堆动态预算（堆的 22%，下限 300 万段、上限 1200 万段），超软上限只抽稀稀疏填充，**外墙 / 内墙 / 顶底 / 支撑永远 100% 保留**；显卡端 420 万实例预算，超了按每层等步长少画几段
+- 实体预览：整块三角面片 + Z 渐变，按世界 Z 裁剪可切层，支撑单独成绿色实体带
+- 摆盘面板新增六面选底（上/下/右/左/后/前），一点即转到贴床
+- 4 套配色主题（暗夜橙 / 石墨灰 / 深海蓝 / 白昼），画布、标签、层号浮标全部跟随
+
+**G-code 解析**
+
+- 按 M82/M83 切换判定挤料（Arco 开 `use_relative_e_distances=1`，旧版把一半以上路径当空驶丢掉），支持 G2/G3、G92、G90/G91
+- 层以 `;LAYER_CHANGE` + 紧随的 `;Z:` 划定，抬升与回抽不再建层
+- 时长 / 耗材自算：时间按每段 F 累加、耗材按挤出长度 × 截面积 × 密度；内核 summary 有值仍优先
+
+**参数与耗材**
+
+- 519 项 Orca 参数全中文，按 Orca 页序分八大批签，枚举值显示中文、提交原始值；支持搜索、只看改过、单项恢复
+- 12 档耗材，配置顺序：预设 → 耗材档 → 快捷开关 → 参数覆盖
+
+**内核**
+
+- 三个 `.so`（`liborca_engine` 41MB / `liborca_core_android` 1MB / `liborca_android_libslic3r_config_impl_subset` 2MB），来自 MobileSlicer（AGPL-3.0），其内核为 OrcaSlicer 的 libslic3r，仅 arm64-v8a
+- 绕过封装内置的 100mm 打印高度误判：校验报错时收下已完整写好的 `failedGcode` 文件（先检查尾部有 `PRINT_END` / `;LAYER_CHANGE` 等结束痕迹），模型按原尺寸输出
+
+**已知限制**
+
+- 体积校验是绕过而非根治，内核某次不产出文件就回到原报错
+- 切片全 CPU 计算，80 万面以上模型几十秒到几分钟，期间预览不可用
+
 ## v1.2.12（versionCode 57）
 
 - 控制页新增 **上传配置** 卡片（「点动」和「校准」之间）：一键把 `beep.cfg`、`addon.cfg`、`printer_gcode_macro.cfg` 传进机器 `printer_data/config`
