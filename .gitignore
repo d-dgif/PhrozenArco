@@ -4,3 +4,10 @@
 build/
 *.log
 tools/
+
+# 1.3.1 切片版 Gradle 构建产物
+arco3d-1.3.1/build/
+arco3d-1.3.1/app/build/
+arco3d-1.3.1/.gradle/
+arco3d-1.3.1/local.properties
+arco3d-1.3.1/**/*.keystore
