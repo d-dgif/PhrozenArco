@@ -4,3 +4,11 @@
 build/
 *.log
 tools/
+
+arco3d-1.3.2/.gradle/
+arco3d-1.3.2/build/
+arco3d-1.3.2/app/build/
+arco3d-1.3.2/local.properties
+arco3d-1.3.2/app/arco.keystore
+arco3d-1.3.2/*.idsig
+arco3d-1.3.2/.idea/
