@@ -1,5 +1,22 @@
 # 更新记录
 
+## v1.3.2（versionCode 63）· 退料温度自定义 + 低温挤出
+
+> 分支 `slicer-1.3.2`，成品见 [Releases v1.3.2](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.2)。在 1.3.1 基础上只做加法，不含 1.3.2–1.3.6 那几版关于隧道上传的实验性改动。
+
+**退料温度可自定义**
+
+- 「控制 → 手动挤出」新增「退料温度」输入：120–300°C，默认 160，超界自动夹到边界值，改完写入配置并同步刷新「冲刷 / 进退料」卡片（如「退料 120°C」）
+- 「退料 50mm」「进料 150mm」不再写死 220 / 250°C，退料走用户设定值
+- 温度等待改双向：目标高于当前就升温、低于当前就降温（`M104 S<目标>` 后轮询），偏差 6°C 内才动挤出机，最长等 5 分钟。此前只处理升温，喷嘴有余温时冷拔会直接高温挤出
+
+**低温挤出开关**
+
+- Klipper 没有实现 Marlin 的 `M302`，喷嘴低于 `min_extrude_temp`（默认 170°C）时普通 `G1 E` 被固件拒绝，报 `Extrude below minimum temp`
+- 手动挤出卡片新增整行开关「低温挤出：已开启 / 已关闭」，点整行切换，状态持久化
+- 开启后两级回退：先发常规 `G1 E`；被固件拒绝时改用 `FORCE_MOVE STEPPER=extruder DISTANCE=… VELOCITY=…` 直接驱动电机；两条都被拒则提示在 `printer.cfg` 加 `[force_move] enable_force_move: True`，或把 `min_extrude_temp` 调低
+- 「退料 50mm」在退料温度低于 170°C 且开关开启时同样走 `FORCE_MOVE`
+
 ## v1.3.1（versionCode 59）· 内置切片器
 
 > 分支 `slicer-1.3.1`，成品见 [Releases v1.3.1](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.1)。1.2.12 的功能全部保留，本版只做加法。

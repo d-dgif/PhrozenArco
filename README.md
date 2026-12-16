@@ -4,7 +4,7 @@
 
 **包名** `com.arco.handy` ｜ **版本** 1.2.12（versionCode 57）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
 
-**切片版 1.3.1**（versionCode 59，内置本地切片器）在分支 [`slicer-1.3.1`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.1/arco3d-1.3.1) 上，成品见 [Releases v1.3.1](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.1)。用户在用的仍是这份主程序，两条线并存。
+**切片版 1.3.2**（versionCode 63，内置本地切片器 + 退料温度自定义 + 低温挤出）在分支 [`slicer-1.3.2`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.2/arco3d-1.3.2) 上，成品见 [Releases v1.3.2](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.2)。用户实际在用的是这一版；1.3.1 留在 [`slicer-1.3.1`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.1/arco3d-1.3.1) 分支，根目录这套 1.2.12 源码仍在维护。
 
 不是 WebView 套壳，也不是把 Fluidd 塞进网页壳里：界面、状态环、床网热力图、进退料流程全部是原生实现，直接走 Moonraker 的 HTTP API。
 
@@ -58,7 +58,7 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 ---
 
 
-## 切片（1.3.1）
+## 切片（1.3.1 / 1.3.2）
 
 1.3.1 在 1.2.12 上加了第 5 个页签「切片」（位于「调平」右边），**切片全程在手机上算**，不联网、不依赖电脑：复用 Orca 的 `libslic3r` arm64 内核，直接输出 G-code 并推到打印机。
 
@@ -73,6 +73,15 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 | 推送 | 复用主程序已配好的打印机地址，切片完直接 `POST /server/files/upload` + `print/start` |
 
 体积校验：内核里 `printable_height` 默认写死 100mm 且改配置键无效，1.3.1 的做法是校验报错时回收它已经写好的 `failedGcode` 文件——属于绕过而非根治，内核某次不产出文件就会回到原报错。
+
+### 1.3.2 的两处新增
+
+| 能力 | 说明 |
+| --- | --- |
+| 退料温度自定义 | 「控制 → 手动挤出」可填 120–300°C（默认 160，超界自动夹），「冲刷/进退料」卡片同步显示；退料不再写死 220°C。温度等待改双向：高于目标降温、低于目标升温，偏差 6°C 内才动挤出机 |
+| 低温挤出开关 | 整行开关「低温挤出：已开启 / 已关闭」。Klipper 没有实现 Marlin 的 `M302`，低于 `min_extrude_temp`（默认 170°C）时 `G1 E` 会被固件拒绝，所以开关打开后先按常规推送，被拒时回退 `FORCE_MOVE STEPPER=extruder`，两条都失败才提示改 `printer.cfg` |
+
+想让低温推送走普通指令，也可以在 `printer.cfg` 的 `[extruder]` 里把 `min_extrude_temp` 调到 120，比 `FORCE_MOVE` 更稳。
 
 切片版是独立的 Gradle 工程（`arco3d-1.3.1/`，需要 JDK 17 + Android SDK 34 + Gradle 8.7，`minSdk 26 / targetSdk 34`），编译步骤和内核说明见 [arco3d-1.3.1/README.md](https://github.com/d-dgif/PhrozenArco/blob/slicer-1.3.1/arco3d-1.3.1/README.md)。
 
@@ -91,7 +100,7 @@ dist/ARCO3D-1.2.12.apk                   # 编译好的成品
 
 编译方式、依赖和踩坑见 [app/README.md](app/README.md)。**仓库不含 keystore**，自己编译出来的包签名不同，装不到已经装了官方版的手机上。
 
-带切片器的 1.3.1 另起一套 Gradle 工程，放在分支 `slicer-1.3.1` 的 `arco3d-1.3.1/` 目录下，不覆盖根目录这套脚本，两条线互不影响。
+带切片器的版本另起一套 Gradle 工程：1.3.1 在分支 `slicer-1.3.1` 的 `arco3d-1.3.1/` 目录下，1.3.2 在分支 `slicer-1.3.2` 的 `arco3d-1.3.2/` 目录下，都不覆盖根目录这套脚本，几条线互不影响。
 
 ## 安装
 
