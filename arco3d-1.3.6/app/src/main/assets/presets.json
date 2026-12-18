@@ -1,0 +1,110 @@
+[
+ {
+  "id": "0.08mm Standard @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.08mm Standard @Phrozen Arco 0.4 nozzle",
+  "zh": "0.08mm · 标准",
+  "layer_height": 0.08,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "grid"
+ },
+ {
+  "id": "0.08mm High Quality @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.08mm High Quality @Phrozen Arco 0.4 nozzle",
+  "zh": "0.08mm · 高精度",
+  "layer_height": 0.08,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "gyroid"
+ },
+ {
+  "id": "0.12mm Standard @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.12mm Standard @Phrozen Arco 0.4 nozzle",
+  "zh": "0.12mm · 标准",
+  "layer_height": 0.12,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "grid"
+ },
+ {
+  "id": "0.12mm High Quality @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.12mm High Quality @Phrozen Arco 0.4 nozzle",
+  "zh": "0.12mm · 高精度",
+  "layer_height": 0.12,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "gyroid"
+ },
+ {
+  "id": "0.16mm Standard @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.16mm Standard @Phrozen Arco 0.4 nozzle",
+  "zh": "0.16mm · 标准",
+  "layer_height": 0.16,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "grid"
+ },
+ {
+  "id": "0.16mm High Quality @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.16mm High Quality @Phrozen Arco 0.4 nozzle",
+  "zh": "0.16mm · 高精度",
+  "layer_height": 0.16,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "gyroid"
+ },
+ {
+  "id": "0.20mm Strength @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.20mm Strength @Phrozen Arco 0.4 nozzle",
+  "zh": "0.20mm · 强度",
+  "layer_height": 0.2,
+  "wall_loops": "6",
+  "infill": "25%",
+  "pattern": "grid"
+ },
+ {
+  "id": "0.20mm Fast @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.20mm Fast @Phrozen Arco 0.4 nozzle",
+  "zh": "0.20mm · 快速",
+  "layer_height": 0.2,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "zig-zag"
+ },
+ {
+  "id": "0.20mm Ultra Fast @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.20mm Ultra Fast @Phrozen Arco 0.4 nozzle",
+  "zh": "0.20mm · 极速",
+  "layer_height": 0.2,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "zig-zag"
+ },
+ {
+  "id": "0.20mm Standard Polymaker @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.20mm Standard Polymaker @Phrozen Arco 0.4 nozzle",
+  "zh": "0.20mm · 标准·Polymaker",
+  "layer_height": 0.2,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "crosshatch"
+ },
+ {
+  "id": "0.24mm Standard @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.24mm Standard @Phrozen Arco 0.4 nozzle",
+  "zh": "0.24mm · 标准",
+  "layer_height": 0.24,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "grid"
+ },
+ {
+  "id": "0.28mm Standard @Phrozen Arco 0.4 nozzle.json",
+  "name": "0.28mm Standard @Phrozen Arco 0.4 nozzle",
+  "zh": "0.28mm · 标准",
+  "layer_height": 0.28,
+  "wall_loops": "2",
+  "infill": "15%",
+  "pattern": "grid"
+ }
+]
