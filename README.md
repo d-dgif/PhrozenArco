@@ -4,7 +4,7 @@
 
 **包名** `com.arco.handy` ｜ **版本** 1.2.12（versionCode 57）｜ **体积** ≈1.3 MB ｜ **适配** Android 5.0+（minSdk 21 / targetSdk 33）
 
-**切片版 1.3.6**（versionCode 67，内置本地切片器 + 退料温度自定义 + 低温挤出 + 内外网双地址）在分支 [`slicer-1.3.6`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.6/arco3d-1.3.6) 上，成品见 [Releases v1.3.6](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.6)。用户实际在用的是这一版；1.3.5、1.3.4、1.3.2、1.3.1 依次留在 `slicer-1.3.5`、`slicer-1.3.4`、[`slicer-1.3.2`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.2/arco3d-1.3.2)、[`slicer-1.3.1`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.1/arco3d-1.3.1) 分支，根目录这套 1.2.12 源码仍在维护。
+**切片版 1.3.7**（versionCode 68，内置本地切片器 + 退料温度自定义 + 低温挤出 + 内外网双地址）在分支 [`slicer-1.3.7`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.7/arco3d-1.3.7) 上，成品见 [Releases v1.3.7](https://github.com/d-dgif/PhrozenArco/releases/tag/v1.3.7)。用户实际在用的是这一版；1.3.6、1.3.5、1.3.4、1.3.2、1.3.1 依次留在 `slicer-1.3.6`、`slicer-1.3.5`、`slicer-1.3.4`、[`slicer-1.3.2`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.2/arco3d-1.3.2)、[`slicer-1.3.1`](https://github.com/d-dgif/PhrozenArco/tree/slicer-1.3.1/arco3d-1.3.1) 分支，根目录这套 1.2.12 源码仍在维护。
 
 不是 WebView 套壳，也不是把 Fluidd 塞进网页壳里：界面、状态环、床网热力图、进退料流程全部是原生实现，直接走 Moonraker 的 HTTP API。
 
@@ -83,7 +83,8 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 | 双地址 | 「设置 → 编辑打印机」拆成「外网地址」「内网地址（可选）」两个字段，首次配置页同样有两个框；地址提示里不带示例 IP |
 | 自动切换 | 后台每 3 秒探一次内网的 `/server/info`（连接 1.2 秒、读取 2.5 秒超时），通了走内网，断了立刻退回外网，恢复后自动切回 |
 | 失败兜底 | 请求打到内网却连不上时，`http` / `httpPost` 捕获 IO 异常后换成外网同一路径重发一次，并把内网标记为不可用，下一次直接走外网 |
-| 状态可见 | 设备页标题下有线路标签「内网」/「外网（内网不通）」；「设置 → 线路」有整行开关「优先内网」，默认开启；机内摄像头默认地址跟随当前线路 |
+| 状态可见 | 设备页标题下有线路标签「内网」/「外网（内网不通）」；「设置 → 线路」有整行开关「优先内网」，默认开启 |
+| 摄像头 | 默认摄像头为自动模式，不存具体地址：按当前线路现算（在家走内网、出门走外网），重连每轮重新取地址，线路变化立刻重连（1.3.7 修正了以前把内网地址写死、出门一直黑屏的问题） |
 | 切片页 | 切片页同样有「外网地址」「内网地址」两个框（1.3.6 修正了两框填反的问题），未手填时自动带出主程序这台机器的两条地址；推送先走内网，失败自动换外网重发一次 |
 
 ### 1.3.2 的两处新增
@@ -95,7 +96,7 @@ Arco 自带 Fluidd 网页，但它只认同一局域网。人在外面时，要�
 
 想让低温推送走普通指令，也可以在 `printer.cfg` 的 `[extruder]` 里把 `min_extrude_temp` 调到 120，比 `FORCE_MOVE` 更稳。
 
-切片版是独立的 Gradle 工程（`arco3d-1.3.6/`，需要 JDK 17 + Android SDK 34 + Gradle 8.7，`minSdk 26 / targetSdk 34`），编译步骤和内核说明见 [arco3d-1.3.6/README.md](https://github.com/d-dgif/PhrozenArco/blob/slicer-1.3.6/arco3d-1.3.6/README.md)。
+切片版是独立的 Gradle 工程（`arco3d-1.3.7/`，需要 JDK 17 + Android SDK 34 + Gradle 8.7，`minSdk 26 / targetSdk 34`），编译步骤和内核说明见 [arco3d-1.3.7/README.md](https://github.com/d-dgif/PhrozenArco/blob/slicer-1.3.7/arco3d-1.3.7/README.md)。
 
 ## 源码
 
@@ -112,11 +113,11 @@ dist/ARCO3D-1.2.12.apk                   # 编译好的成品
 
 编译方式、依赖和踩坑见 [app/README.md](app/README.md)。**仓库不含 keystore**，自己编译出来的包签名不同，装不到已经装了官方版的手机上。
 
-带切片器的版本另起一套 Gradle 工程：1.3.1 / 1.3.2 / 1.3.4 / 1.3.5 / 1.3.6 分别在分支 `slicer-1.3.1`、`slicer-1.3.2`、`slicer-1.3.4`、`slicer-1.3.5`、`slicer-1.3.6` 的 `arco3d-1.3.1/`、`arco3d-1.3.2/`、`arco3d-1.3.4/`、`arco3d-1.3.5/`、`arco3d-1.3.6/` 目录下，都不覆盖根目录这套脚本，几条线互不影响。
+带切片器的版本另起一套 Gradle 工程：1.3.1 / 1.3.2 / 1.3.4 / 1.3.5 / 1.3.6 / 1.3.7 分别在分支 `slicer-1.3.1`、`slicer-1.3.2`、`slicer-1.3.4`、`slicer-1.3.5`、`slicer-1.3.6`、`slicer-1.3.7` 的 `arco3d-1.3.1/`、`arco3d-1.3.2/`、`arco3d-1.3.4/`、`arco3d-1.3.5/`、`arco3d-1.3.6/`、`arco3d-1.3.7/` 目录下，都不覆盖根目录这套脚本，几条线互不影响。
 
 ## 安装
 
-1. 下载 [`dist/ARCO3D-1.2.12.apk`](dist/ARCO3D-1.2.12.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。要带切片功能的，下 [v1.3.6 的 APK](https://github.com/d-dgif/PhrozenArco/releases/download/v1.3.6/ARCO3D-1.3.6.apk)，签名相同可覆盖升级、配置不丢。
+1. 下载 [`dist/ARCO3D-1.2.12.apk`](dist/ARCO3D-1.2.12.apk)，或从 [Releases](https://github.com/d-dgif/PhrozenArco/releases/latest) 直接拿安装包。要带切片功能的，下 [v1.3.7 的 APK](https://github.com/d-dgif/PhrozenArco/releases/download/v1.3.7/ARCO3D-1.3.7.apk)，签名相同可覆盖升级、配置不丢。
 2. 手机允许「安装未知来源应用」，装完打开。
 3. 首次启动填服务器地址：`http://<你的服务器IP>:8808`（后面不要带斜杠）。
 4. 服务器如果加了访问口令（Nginx Basic Auth），同一页把账号、密码也填上；没加就留空。
