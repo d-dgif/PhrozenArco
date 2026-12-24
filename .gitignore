@@ -4,3 +4,10 @@
 build/
 *.log
 tools/
+.gradle/
+build/
+app/build/
+local.properties
+arco.keystore
+*.idsig
+.idea/
