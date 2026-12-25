@@ -70,15 +70,24 @@ class CloudLive(context: Context) {
     private var startCands: List<String> = emptyList()
     private var startOkId = ""
     private var iceCount = 0
+    private var iceFallback = false
     private var sigState = "未连接"
     private var offerCount = 0
     private var lastTarget = ""
+    private var lastTargetId = ""
+    private val pendingIce = ArrayList<String>()
+    private var strategyIdx = 0
     private var lastJoinAt = 0L
     private var rxEvents = 0
     private var lastRx = ""
     private var gotRemoteOffer = false
     private var retriggered = false
     private var retriggerAtSec = -1
+    private var myPeerId = ""
+    private var joinPayload = ""
+    private var respInfo = ""
+    private var caps = ""
+    private val evCounts = LinkedHashMap<String, Int>()
     private var shotSeq = 0
     private val shots = ConcurrentHashMap<String, Shot>()
 
@@ -127,6 +136,7 @@ class CloudLive(context: Context) {
         str(device, "id").takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
         sn.takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
         startCands = cands
+        caps = "webrtc=" + flag(dev, "withWebRTC") + " live=" + flag(dev, "withLive") + " shot=" + flag(dev, "withScreenshot")
         h.post { doStart(cands) }
     }
 
@@ -141,13 +151,13 @@ class CloudLive(context: Context) {
                 try {
                     val d = CloudApi.startWebRtc(token, cid)
                     if (startOkId.isEmpty()) startOkId = cid
-                    val arr = iceServersOf(d)
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        if (seen.add(o.toString())) ice.put(o)
-                    }
-                    Log.i(TAG, "start_webrtc($cid) ok, ice=" + arr.length())
-                    if (ice.length() > 0) break
+                    val before = ice.length()
+                    extractIce(d, ice, seen)
+                    val cfg = d.optJSONObject("config")
+                    respInfo = "data[" + d.keys().asSequence().joinToString(",") + "] cfg["
+                    respInfo += (if (cfg != null) cfg.keys().asSequence().joinToString(",") else "-") + "]"
+                    Log.i(TAG, "start_webrtc($cid) ok, resp=" + d.toString().take(400))
+                    if (ice.length() > before) break
                 } catch (e: Exception) {
                     lastErr = e.message ?: e.javaClass.simpleName
                     Log.w(TAG, "start_webrtc($cid) failed: $lastErr")
@@ -170,10 +180,39 @@ class CloudLive(context: Context) {
         }
     }
 
-    private fun iceServersOf(data: JSONObject): JSONArray {
-        val cfg = data.optJSONObject("config")
-        val arr = cfg?.optJSONArray("iceServers") ?: data.optJSONArray("iceServers")
-        return arr ?: JSONArray()
+    /** 从 start_webrtc 返回里尽量找出 ICE 服务器（字段位置可能是 data/config 下的 iceServers / ice_servers 等） */
+    private fun extractIce(data: JSONObject, out: JSONArray, seen: HashSet<String>) {
+        val holders = ArrayList<JSONObject>()
+        holders.add(data)
+        data.optJSONObject("config")?.let { holders.add(it) }
+        data.optJSONObject("config")?.optJSONObject("webrtc")?.let { holders.add(it) }
+        data.optJSONObject("webrtc")?.let { holders.add(it) }
+        for (h in holders) {
+            for (k in arrayOf("iceServers", "ice_servers", "iceServersList", "ice")) {
+                val v = h.opt(k) ?: continue
+                if (v is JSONArray) {
+                    for (i in 0 until v.length()) {
+                        val o = v.optJSONObject(i) ?: continue
+                        if (seen.add(o.toString())) out.put(o)
+                    }
+                } else if (v is JSONObject) {
+                    if (seen.add(v.toString())) out.put(v)
+                }
+            }
+        }
+    }
+
+    private fun flag(o: JSONObject?, key: String): String {
+        if (o == null) return "-"
+        val v = o.opt(key) ?: return "-"
+        return when (v) {
+            is Boolean -> if (v) "1" else "0"
+            is Number -> if (v.toInt() != 0) "1" else "0"
+            else -> {
+                val t = v.toString().lowercase()
+                if (t == "true" || t == "1") "1" else "0"
+            }
+        }
     }
 
     private fun connectSignal() {
@@ -195,6 +234,7 @@ class CloudLive(context: Context) {
                         h.post {
                             rxEvents++
                             lastRx = label + (if (preview.isNotEmpty()) " " + preview else "")
+                            evCounts[label] = (evCounts[label] ?: 0) + 1
                             Log.i(TAG, "rx " + label + " " + preview)
                         }
                     } catch (_: Throwable) {
@@ -208,6 +248,17 @@ class CloudLive(context: Context) {
                 try {
                     s.emit("join-room", JSONObject().put("roomId", roomId))
                     lastJoinAt = SystemClock.elapsedRealtime()
+                } catch (_: Throwable) {
+                }
+                try {
+                    synchronized(pendingIce) {
+                        for (p in pendingIce) {
+                            try {
+                                s.emit("webrtc-ice-candidate", JSONObject(p))
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
                 } catch (_: Throwable) {
                 }
                 h.postDelayed({ if (!stopped && !answered) sendOffer() }, 300)
@@ -224,6 +275,17 @@ class CloudLive(context: Context) {
                     val em = (args.firstOrNull() as? JSONObject)?.optString("message", "")
                         ?: args.firstOrNull()?.toString() ?: ""
                     h.post { refreshWaiting("信令连接失败：" + em) }
+                }
+            }
+            s.on("room-joined") { args ->
+                try {
+                    val o = args.firstOrNull() as? JSONObject
+                    if (o != null) {
+                        val pid = o.optString("peerId", "")
+                        if (pid.isNotEmpty()) myPeerId = pid
+                        joinPayload = o.toString().take(180)
+                    }
+                } catch (_: Throwable) {
                 }
             }
             s.on("webrtc-answer") { args -> h.post { handleAnswer(args.firstOrNull()) } }
@@ -259,6 +321,14 @@ class CloudLive(context: Context) {
                 Log.w(TAG, "bad ice server: " + o.toString(), t)
             }
         }
+        if (servers.isEmpty()) {
+            // 官方返回里没找到 ICE 服务器时的兜底：至少加个公共 STUN，能拿到公网候选
+            try {
+                servers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+                iceFallback = true
+            } catch (_: Throwable) {
+            }
+        }
         val cfg = PeerConnection.RTCConfiguration(servers)
         cfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         cfg.iceCandidatePoolSize = 10
@@ -280,8 +350,6 @@ class CloudLive(context: Context) {
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
             override fun onIceCandidate(candidate: IceCandidate?) {
                 if (candidate == null || stopped) return
-                val s = socket ?: return
-                if (!s.connected()) return
                 try {
                     val c = JSONObject()
                         .put("candidate", candidate.sdp)
@@ -291,6 +359,12 @@ class CloudLive(context: Context) {
                         .put("roomId", roomId)
                         .put("targetPeerId", currentTarget())
                         .put("candidate", c)
+                    val s = socket
+                    if (s == null || !s.connected()) {
+                        // 信令还没连上：先把候选缓存起来，连上后补发，避免本地候选全丢
+                        synchronized(pendingIce) { if (pendingIce.size < 40) pendingIce.add(payload.toString()) }
+                        return
+                    }
                     s.emit("webrtc-ice-candidate", payload)
                 } catch (_: Throwable) {
                 }
@@ -371,7 +445,7 @@ class CloudLive(context: Context) {
         }, constraints)
     }
 
-    private fun currentTarget(): String = if (targetAttempt % 2 == 0) sn else roomId
+    private fun currentTarget(): String = lastTargetId
 
     private fun elapsedSec(): Int = ((SystemClock.elapsedRealtime() - waitStart) / 1000).toInt()
 
@@ -383,25 +457,52 @@ class CloudLive(context: Context) {
         val local = p.localDescription ?: return
         try {
             val offer = JSONObject().put("type", "offer").put("sdp", local.description)
-            val payload = JSONObject()
-                .put("roomId", roomId)
-                .put("targetPeerId", currentTarget())
-                .put("offer", offer)
+            val payload = JSONObject().put("roomId", roomId)
+            // 三种发送方式轮着试：目标=SN / 目标=device-SN / 不带目标（广播给房间内对端）
+            when (strategyIdx % 3) {
+                0 -> {
+                    lastTargetId = sn
+                    lastTarget = "SN"
+                    payload.put("targetPeerId", lastTargetId)
+                }
+                1 -> {
+                    lastTargetId = roomId
+                    lastTarget = "房间号"
+                    payload.put("targetPeerId", lastTargetId)
+                }
+                else -> {
+                    lastTargetId = ""
+                    lastTarget = "广播"
+                }
+            }
+            strategyIdx++
+            payload.put("offer", offer)
             s.emit("webrtc-offer", payload)
             offerCount++
-            lastTarget = currentTarget()
+            try {
+                synchronized(pendingIce) {
+                    for (pi in pendingIce) {
+                        try {
+                            val po = JSONObject(pi)
+                            if (lastTargetId.isNotEmpty()) po.put("targetPeerId", lastTargetId) else po.remove("targetPeerId")
+                            s.emit("webrtc-ice-candidate", po)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "emit offer", t)
         }
         h.removeCallbacks(retryOffer)
-        h.postDelayed(retryOffer, 6000)
+        h.postDelayed(retryOffer, 4000)
     }
 
-    // 打印机上线慢（官方 App 也要等 20–40 秒）：每 6 秒重发 offer，对端地址 sn / device-sn 轮流试；
+    // 打印机上线慢（官方 App 也要等 20–40 秒）：每 4 秒重发 offer（SN / 房间号 / 广播 轮流试）；
     // 15 秒还没动静就再发一次 start_webrtc 把打印机重新叫醒
     private val retryOffer = Runnable {
         if (stopped || answered) return@Runnable
-        targetAttempt++
         val sec = elapsedSec()
         if (sec > MAX_WAIT_SEC) {
             refreshWaiting("等了 " + sec + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
@@ -460,14 +561,27 @@ class CloudLive(context: Context) {
 
     private fun refreshWaiting(head: String) {
         val sb = StringBuilder(head)
-        sb.append("\n开流:").append(if (startOkId.isEmpty()) "无" else startOkId.takeLast(8))
-            .append(" 中继:").append(iceCount)
-            .append(" 信令:").append(sigState)
-        sb.append("\n房间:").append(roomId).append(" 已join:").append((SystemClock.elapsedRealtime() - lastJoinAt) / 1000).append("s前")
-        sb.append("\n已发offer:").append(offerCount).append(" 目标:").append(lastTarget)
+        sb.append("\n开流id:").append(if (startOkId.isEmpty()) "无" else startOkId.takeLast(8))
+            .append(" 中继:").append(if (iceFallback) "0+stun" else iceCount.toString())
+            .append(" 能力:").append(caps)
+        if (respInfo.isNotEmpty()) sb.append("\n开流返回:").append(respInfo)
+        sb.append("\n信令:").append(sigState)
+        if (myPeerId.isNotEmpty()) sb.append(" 我:").append(myPeerId)
+        sb.append("\n房间:").append(roomId).append(" join:")
+            .append(if (lastJoinAt == 0L) "未" else ((SystemClock.elapsedRealtime() - lastJoinAt) / 1000).toString() + "s前")
+        sb.append("\noffer:").append(offerCount).append(" 上次目标:").append(lastTarget)
         if (retriggerAtSec > 0) sb.append(" 重开流:").append(retriggerAtSec).append("s")
-        sb.append("\n收到事件:").append(rxEvents)
-        if (lastRx.isNotEmpty()) sb.append(" 最近:").append(lastRx)
+        sb.append("\n事件:").append(rxEvents)
+        if (evCounts.isNotEmpty()) {
+            sb.append(" ")
+            var k = 0
+            for ((n, c) in evCounts) {
+                if (k > 0) sb.append(" ")
+                sb.append(n).append("×").append(c)
+                if (++k >= 4) break
+            }
+        }
+        if (joinPayload.isNotEmpty()) sb.append("\njoined:").append(joinPayload)
         setStatus(sb.toString())
     }
 
