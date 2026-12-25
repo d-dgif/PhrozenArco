@@ -2624,6 +2624,21 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     }
 
     void settingsPage() {
+        LinearLayout cloudCard = card();
+        LinearLayout cloudRow = new LinearLayout(this);
+        cloudRow.setOrientation(LinearLayout.HORIZONTAL);
+        cloudRow.setGravity(Gravity.CENTER_VERTICAL);
+        cloudRow.addView(tv("Phrozen 官方云（试验）", 14, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        cloudRow.addView(tv("打开 ›", 13, ACCENT, true));
+        cloudCard.addView(cloudRow);
+        cloudCard.addView(tv("用 PhrozenGO 账号登录后，通过官方服务器看状态、暂停 / 继续 / 停止。官方云只提供这几项，点动、温度、Z 偏移等仍走 Moonraker。", 11, SUB, false));
+        cloudCard.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, CloudActivity.class));
+            }
+        });
+        addCard(cloudCard);
+
         LinearLayout cLf = card();
         cLf.addView(tv("线路", 12, SUB, false));
         gap(4);

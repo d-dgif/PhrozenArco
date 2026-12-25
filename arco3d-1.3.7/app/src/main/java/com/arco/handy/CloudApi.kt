@@ -1,0 +1,99 @@
+package com.arco.handy
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * Phrozen 官方云（PhrozenGO）的最小客户端。
+ * 只做：登录 / 拉设备列表 / 扫码绑定 / 暂停 / 继续 / 停止。
+ * 接口来自对 PhrozenGO 2.6.0 APK 的静态分析，属于未公开接口，随时可能变动。
+ */
+object CloudApi {
+    const val BASE = "https://device.phrozen3d.com"
+
+    class ApiException(val httpCode: Int, val bizStatus: Int, message: String) : Exception(message)
+
+    fun login(email: String, password: String): String {
+        val body = JSONObject()
+        body.put("email", email)
+        body.put("password", password)
+        val obj = call("POST", "/mobile/login", null, body)
+        val token = obj.optString("access_token", "")
+        if (token.isEmpty()) throw ApiException(200, -999, "登录成功但没拿到 token")
+        return token
+    }
+
+    /** 返回云端的设备数组，每个元素含 id / sn / name / state / currentLayer / totalLayer / ... */
+    fun devices(token: String): List<JSONObject> {
+        val obj = call("GET", "/mobile/devices?offset=0&count=50", token, null)
+        val arr: JSONArray = obj.optJSONArray("devices") ?: return emptyList()
+        val out = ArrayList<JSONObject>(arr.length())
+        for (i in 0 until arr.length()) {
+            val d = arr.optJSONObject(i) ?: continue
+            out.add(d)
+        }
+        return out
+    }
+
+    /** 绑定：请求体就是打印机屏幕二维码里的 JSON 原文 */
+    fun bind(token: String, payload: JSONObject): JSONObject =
+        call("POST", "/mobile/bindDevices", token, payload)
+
+    /** action = pause / resume / stop；路径里用的是设备的 id（不是 sn） */
+    fun control(token: String, deviceId: String, action: String): JSONObject =
+        call("POST", "/mobile/devices/" + deviceId + "/" + action, token, null)
+
+    private fun call(method: String, path: String, token: String?, body: JSONObject?): JSONObject {
+        var code = -1
+        val text: String
+        try {
+            val conn = URL(BASE + path).openConnection() as HttpURLConnection
+            conn.requestMethod = method
+            conn.connectTimeout = 10000
+            conn.readTimeout = 15000
+            conn.setRequestProperty("Accept", "application/json")
+            conn.setRequestProperty("User-Agent", "ARCO3D-Cloud/1.0")
+            if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token)
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                BufferedOutputStream(conn.outputStream).use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            conn.disconnect()
+        } catch (e: Exception) {
+            throw ApiException(-1, -1, "网络错误：" + (e.message ?: e.javaClass.simpleName))
+        }
+        if (code == 401 || code == 403) throw ApiException(code, 5, "登录已过期，请重新登录")
+        val obj: JSONObject = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            if (code == 429) throw ApiException(code, 429, "请求太频繁，请稍后再试")
+            throw ApiException(code, -1, "服务器返回异常（HTTP $code）")
+        }
+        val st = obj.optInt("status", 0)
+        if (st != 0) throw ApiException(code, st, statusText(st))
+        return obj
+    }
+
+    private fun statusText(st: Int): String = when (st) {
+        1 -> "账号不存在或邮箱未验证"
+        2 -> "密码错误"
+        3 -> "验证码错误"
+        4 -> "邮箱已注册"
+        5 -> "登录已过期，请重新登录"
+        6 -> "没找到设备：确认打印机已开机、联网，并在屏幕上开启了远程控制"
+        7 -> "这台打印机已绑定其他账号（先去官方 App 解绑）"
+        8 -> "该登录方式已绑定其他账号"
+        9 -> "当前账号已绑定这台打印机"
+        10 -> "推送服务不可用"
+        -999 -> "未知错误"
+        -1 -> "网络异常"
+        else -> "操作失败（status=$st）"
+    }
+}
