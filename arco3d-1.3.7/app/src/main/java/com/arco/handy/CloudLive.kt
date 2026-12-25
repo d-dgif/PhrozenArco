@@ -87,6 +87,8 @@ class CloudLive(context: Context) {
     private var joinPayload = ""
     private var respInfo = ""
     private var caps = ""
+    private var devKeys = ""
+    private val attempts = ArrayList<String>()
     private val evCounts = LinkedHashMap<String, Int>()
     private var shotSeq = 0
     private val shots = ConcurrentHashMap<String, Shot>()
@@ -137,6 +139,11 @@ class CloudLive(context: Context) {
         sn.takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
         startCands = cands
         caps = "webrtc=" + flag(dev, "withWebRTC") + " live=" + flag(dev, "withLive") + " shot=" + flag(dev, "withScreenshot")
+        try {
+            devKeys = "[" + device.keys().asSequence().joinToString(",") + "]"
+            if (dev != null) devKeys += ".device[" + dev.keys().asSequence().joinToString(",") + "]"
+        } catch (_: Throwable) {
+        }
         h.post { doStart(cands) }
     }
 
@@ -147,24 +154,54 @@ class CloudLive(context: Context) {
             val ice = JSONArray()
             val seen = HashSet<String>()
             var lastErr: String? = null
+            attempts.clear()
             for (cid in cands) {
+                val tag = cid.takeLast(6)
                 try {
-                    val d = CloudApi.startWebRtc(token, cid)
-                    if (startOkId.isEmpty()) startOkId = cid
-                    val before = ice.length()
-                    extractIce(d, ice, seen)
-                    val cfg = d.optJSONObject("config")
-                    respInfo = "data[" + d.keys().asSequence().joinToString(",") + "] cfg["
-                    respInfo += (if (cfg != null) cfg.keys().asSequence().joinToString(",") else "-") + "]"
-                    Log.i(TAG, "start_webrtc($cid) ok, resp=" + d.toString().take(400))
-                    if (ice.length() > before) break
+                    val r = CloudApi.startWebRtcRaw(token, cid)
+                    val root = r.json
+                    val data = root?.optJSONObject("data")
+                    val st = data?.optInt("status", 0) ?: -1
+                    val shortCid = tag
+                    val preview = r.text.replace("\n", " ").take(110)
+                    attempts.add(shortCid + "→" + r.httpCode + ":" + preview)
+                    Log.i(TAG, "start_webrtc($cid) http=" + r.httpCode + " body=" + r.text.take(400))
+                    if (r.httpCode !in 200..299) {
+                        lastErr = "HTTP " + r.httpCode
+                        continue
+                    }
+                    if (root == null) {
+                        lastErr = "返回不是 JSON"
+                        continue
+                    }
+                    val rootSt = root.optInt("status", root.optInt("code", 0))
+                    if (rootSt != 0) {
+                        lastErr = statusOf(rootSt)
+                        continue
+                    }
+                    if (st != 0) {
+                        lastErr = "开流被拒 status=$st"
+                        continue
+                    }
+                    if (data == null || data.length() == 0) {
+                        lastErr = "data 为空"
+                        continue
+                    }
+                    startOkId = cid
+                    respInfo = "data[" + data.keys().asSequence().joinToString(",") + "]"
+                    val cfg = data.optJSONObject("config")
+                    if (cfg != null) respInfo += " cfg[" + cfg.keys().asSequence().joinToString(",") + "]"
+                    extractIce(data, ice, seen)
+                    if (ice.length() > 0) break
                 } catch (e: Exception) {
-                    lastErr = e.message ?: e.javaClass.simpleName
+                    val em = e.message ?: e.javaClass.simpleName
+                    lastErr = em
+                    attempts.add(tag + "→异常:" + em.take(40))
                     Log.w(TAG, "start_webrtc($cid) failed: $lastErr")
                 }
             }
             if (startOkId.isEmpty()) {
-                setStatus("开流失败：" + (lastErr ?: "未知错误"))
+                setStatus("开流失败：" + (lastErr ?: "未知错误") + "\n" + attempts.joinToString("\n"))
                 return
             }
             iceCount = ice.length()
@@ -522,8 +559,9 @@ class CloudLive(context: Context) {
         try {
             for (cid in ids) {
                 try {
-                    CloudApi.startWebRtc(token, cid)
-                    break
+                    val r = CloudApi.startWebRtcRaw(token, cid)
+                    val d = r.json?.optJSONObject("data")
+                    if (r.httpCode in 200..299 && d != null && d.length() > 0) break
                 } catch (_: Exception) {
                 }
             }
@@ -559,12 +597,23 @@ class CloudLive(context: Context) {
         }
     }
 
+    private fun statusOf(st: Int): String = when (st) {
+        1 -> "账号不存在"
+        2 -> "密码错误"
+        5 -> "登录过期"
+        6 -> "没找到设备（不在线/未开远程控制）"
+        10 -> "推送服务不可用"
+        else -> "status=$st"
+    }
+
     private fun refreshWaiting(head: String) {
         val sb = StringBuilder(head)
         sb.append("\n开流id:").append(if (startOkId.isEmpty()) "无" else startOkId.takeLast(8))
             .append(" 中继:").append(if (iceFallback) "0+stun" else iceCount.toString())
             .append(" 能力:").append(caps)
-        if (respInfo.isNotEmpty()) sb.append("\n开流返回:").append(respInfo)
+        if (respInfo.isNotEmpty()) sb.append(" 返回:").append(respInfo)
+        if (devKeys.isNotEmpty()) sb.append("\n设备键:").append(devKeys)
+        if (attempts.isNotEmpty()) sb.append("\n开流原始返回:").append(attempts.joinToString(" | "))
         sb.append("\n信令:").append(sigState)
         if (myPeerId.isNotEmpty()) sb.append(" 我:").append(myPeerId)
         sb.append("\n房间:").append(roomId).append(" join:")

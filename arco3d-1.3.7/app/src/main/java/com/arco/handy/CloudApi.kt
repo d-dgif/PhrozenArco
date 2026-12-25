@@ -46,19 +46,39 @@ object CloudApi {
     fun control(token: String, deviceId: String, action: String): JSONObject =
         call("POST", "/mobile/devices/" + deviceId + "/" + action, token, null)
 
+    /** start_webrtc 的原始返回：HTTP 状态码 + 原始文本 + 解析后的 JSON（可能为空） */
+    class RawResp(val httpCode: Int, val text: String, val json: JSONObject?)
+
     /**
      * 让官方云为这台设备开启 WebRTC 推流（实时画面 / 截图都走这条连接）。
-     * 返回 data，里面 config.iceServers 是 TURN/STUN 凭据；data.status != 0 表示机器拒绝开流。
+     * 返回完整 root JSON，里面 data.config.iceServers 是 TURN/STUN 凭据；data.status != 0 表示机器拒绝开流。
+     * 注意：data 可能是空对象，这里不做默认成功，交给调用方按原始响应判断。
      */
-    fun startWebRtc(token: String, deviceId: String): JSONObject {
-        val obj = call("POST", "/mobile/devices/" + deviceId + "/start_webrtc", token, JSONObject())
-        val data = obj.optJSONObject("data") ?: JSONObject()
-        val st = data.optInt("status", 0)
-        if (st != 0) throw ApiException(200, 500 + st, "官方云没让这台打印机开实时画面（status=$st），可能机器不支持或当前不在线")
-        return data
+    fun startWebRtcRaw(token: String, deviceId: String): RawResp {
+        val (code, text) = callRaw("POST", "/mobile/devices/" + deviceId + "/start_webrtc", token, JSONObject())
+        val obj: JSONObject? = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            null
+        }
+        return RawResp(code, text, obj)
     }
 
     private fun call(method: String, path: String, token: String?, body: JSONObject?): JSONObject {
+        val (code, text) = callRaw(method, path, token, body)
+        if (code == 401 || code == 403) throw ApiException(code, 5, "登录已过期，请重新登录")
+        val obj: JSONObject = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            if (code == 429) throw ApiException(code, 429, "请求太频繁，请稍后再试")
+            throw ApiException(code, -1, "服务器返回异常（HTTP $code）")
+        }
+        val st = obj.optInt("status", 0)
+        if (st != 0) throw ApiException(code, st, statusText(st))
+        return obj
+    }
+
+    private fun callRaw(method: String, path: String, token: String?, body: JSONObject?): Pair<Int, String> {
         var code = -1
         val text: String
         try {
@@ -81,16 +101,7 @@ object CloudApi {
         } catch (e: Exception) {
             throw ApiException(-1, -1, "网络错误：" + (e.message ?: e.javaClass.simpleName))
         }
-        if (code == 401 || code == 403) throw ApiException(code, 5, "登录已过期，请重新登录")
-        val obj: JSONObject = try {
-            JSONObject(text)
-        } catch (e: Exception) {
-            if (code == 429) throw ApiException(code, 429, "请求太频繁，请稍后再试")
-            throw ApiException(code, -1, "服务器返回异常（HTTP $code）")
-        }
-        val st = obj.optInt("status", 0)
-        if (st != 0) throw ApiException(code, st, statusText(st))
-        return obj
+        return Pair(code, text)
     }
 
     private fun statusText(st: Int): String = when (st) {

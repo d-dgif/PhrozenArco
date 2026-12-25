@@ -4,7 +4,7 @@
 
 仓库地址：**https://github.com/d-dgif/PhrozenArco**（App 内「设置」页最底部也有入口）
 
-当前版本：**1.3.12（versionCode 73）**，包名 `com.arco.handy`，签名沿用原 ARCO3D 的 `arco.keystore`，可直接覆盖升级、配置不丢。
+当前版本：**1.3.13（versionCode 74）**，包名 `com.arco.handy`，签名沿用原 ARCO3D 的 `arco.keystore`，可直接覆盖升级、配置不丢。
 
 ---
 
