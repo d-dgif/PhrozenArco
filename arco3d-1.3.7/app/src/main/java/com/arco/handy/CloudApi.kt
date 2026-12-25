@@ -64,6 +64,22 @@ object CloudApi {
         return RawResp(code, text, obj)
     }
 
+    /**
+     * 让官方云为这台设备开启 TUTK/Kalay 直播（实时画面的真正通道）。
+     * 返回 201 {"status":0} 表示服务端已受理；真正的 udid/pinCode 会通过 /mobile 命名空间的
+     * Socket.IO 事件 {type:"live", udid, pinCode, sn, resolutionWidth, resolutionHeight} 推送过来。
+     */
+    fun startLiveRaw(token: String, deviceId: String, region: String = "cn"): RawResp {
+        val body = JSONObject().put("region", if (region == "cn") "cn" else "")
+        val (code, text) = callRaw("POST", "/mobile/devices/" + deviceId + "/live", token, body)
+        val obj: JSONObject? = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            null
+        }
+        return RawResp(code, text, obj)
+    }
+
     private fun call(method: String, path: String, token: String?, body: JSONObject?): JSONObject {
         val (code, text) = callRaw(method, path, token, body)
         if (code == 401 || code == 403) throw ApiException(code, 5, "登录已过期，请重新登录")

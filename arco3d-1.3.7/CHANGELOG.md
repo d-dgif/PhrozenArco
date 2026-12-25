@@ -1,9 +1,19 @@
 # 更新日志
 
 > ARCO 3D（`com.arco.handy`）· 普罗森 Arco 手机远程控制 + 本地切片
-> 当前版本 1.3.14（versionCode 75）· 1.3.1 之前的改动已并入 1.3.1 条目
+> 当前版本 1.3.15（versionCode 76）· 1.3.1 之前的改动已并入 1.3.1 条目
 
-## 1.3.14（当前版本）
+## 1.3.15（当前版本）
+
+### 官方云实时画面改走官方真正的通道：TUTK / Kalay Nebula P2P（不是 WebRTC）
+
+- 继续用官方账号实测确认：这台 ARCO 的 `start_webrtc` + `/webrtc` 信令房间里始终没有打印机 peer（只有自己/别人的 user peer），WebRTC 这条路在这台机器上走不通；而官方 PhrozenGO 2.6.0 内置了完整的 TUTK/Kalay 原生 SDK，并有两套直播实现——WebRTC 版和 TUTK 版，这台机型走的是 TUTK。
+- 新流程（照官方 JS 的 TUTK 实现）：连 Socket.IO `/mobile` 命名空间 → `POST /mobile/devices/{id}/live {"region":"cn"}` → 服务端推送 `{type:"live", udid, pinCode, resolutionWidth, resolutionHeight}`（偶尔先推 `liveError 999`，会自动重试）→ TUTK SDK 绑定/连接：`Nebula_Client_New` → `Nebula_Client_Bind(pinCode)` → `IOTC_Client_Connect_By_Nebula(amToken, "phrozen")` → `avClientStartEx` → `avSendJSONCtrlRequest(startVideo)` → `avRecvFrameData2` 收帧。
+- 集成官方 APK 里那套 TUTK 原生库（`libIOTCAPIs/libAVAPIs/libRDTAPIs/libTUTKGlobalAPIs/libP2PTunnelAPIs/libNebulaAPIs`，arm64-v8a）及其 Java 接口层；按帧头自动识别编码：H.264 交给 MediaCodec 直接渲染到 SurfaceView（硬件 3 秒不出帧自动退软件解码，最多重启 5 次），MJPEG 则逐帧画到 TextureView。
+- 摄像头卡片换成自绘的 `TutkCamView`（SurfaceView + TextureView 双目标）；截图改为从当前画面抓图：H.264 用 PixelCopy 抓 SurfaceView，MJPEG 用 TextureView 的 Bitmap，弹窗展示和保存逻辑不变。
+- 在屏状态会显示当前阶段（连接 /mobile 通知通道 → 请求开流 → 等凭据 → TUTK 初始化 / 绑定 / 连接 / 开视频通道 / 等帧）；哪一步失败会直接显示对应错误码，点「重连」重走整套流程。
+
+## 1.3.14
 
 ### 修开流请求：返回是 `{status, config}` 挂在根上，且设备标识要用列表 id（不是 moduleID）
 

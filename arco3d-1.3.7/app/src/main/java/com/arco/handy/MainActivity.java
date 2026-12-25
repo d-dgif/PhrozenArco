@@ -172,13 +172,9 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         cloudInfoTxt = null;
         cloudCamStatus = null;
         cloudHintTxt = null;
-        if (cloudRenderer != null) {
-            try { cloudRenderer.release(); } catch (Throwable ignore) { }
-            cloudRenderer = null;
-        }
-        if (cloudEgl != null) {
-            try { cloudEgl.release(); } catch (Throwable ignore) { }
-            cloudEgl = null;
+        if (cloudCamView != null) {
+            try { cloudCamView.release(); } catch (Throwable ignore) { }
+            cloudCamView = null;
         }
     }
 
@@ -187,12 +183,11 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         cloudLive = null;
         cloudLiveSn = "";
         if (l != null) { try { l.stop(); } catch (Throwable ignore) { } }
-        if (cloudRenderer != null) { try { cloudRenderer.clearImage(); } catch (Throwable ignore) { } }
     }
 
     void startCloudLive() {
         if (tab != TAB_DEVICE || !cloudOn()) return;
-        if (cloudRenderer == null) return;
+        if (cloudCamView == null) return;
         final JSONObject d = cloudDevObj;
         if (d == null) return;
         final String sn = optS(d, "sn");
@@ -207,7 +202,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         }
         final CloudLive l = new CloudLive(this);
         cloudLive = l;
-        l.start(tk, d, new CloudLive.Callback() {
+        l.start(tk, d, cloudCamView, new CloudLive.Callback() {
             public void onStatus(final String text) {
                 ui.post(new Runnable() {
                     public void run() {
@@ -219,12 +214,11 @@ public class MainActivity extends androidx.activity.ComponentActivity {
                 });
             }
 
-            public void onVideoTrack(final org.webrtc.VideoTrack track) {
+            public void onConnected() {
                 ui.post(new Runnable() {
                     public void run() {
-                        if (cloudRenderer != null && cloudLive == l) {
-                            try { track.addSink(cloudRenderer); } catch (Throwable ignore) { }
-                            if (cloudCamStatus != null) cloudCamStatus.setVisibility(View.GONE);
+                        if (cloudLive == l && cloudCamStatus != null) {
+                            cloudCamStatus.setVisibility(View.GONE);
                         }
                     }
                 });
@@ -312,7 +306,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
             }
         });
 
-        // 摄像头：官方 WebRTC 实时画面 + 截图
+        // 摄像头：官方云实时画面（TUTK/Kalay P2P）+ 截图
         LinearLayout c2 = card();
         LinearLayout ch = new LinearLayout(this);
         ch.setOrientation(LinearLayout.HORIZONTAL);
@@ -334,15 +328,10 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         FrameLayout frame = new FrameLayout(this);
         frame.setBackground(bgdc(0xFF000000, 12, LINEC));
         try {
-            cloudEgl = org.webrtc.EglBase.create();
-            cloudRenderer = new org.webrtc.SurfaceViewRenderer(this);
-            cloudRenderer.init(cloudEgl.getEglBaseContext(), null);
-            cloudRenderer.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT);
-            cloudRenderer.setEnableHardwareScaler(true);
-            fire(cloudRenderer, "setBackgroundColor", new Class[]{int.class}, new Object[]{0xFF000000});
-            frame.addView(cloudRenderer, new FrameLayout.LayoutParams(-1, -1));
+            cloudCamView = new TutkCamView(this);
+            frame.addView(cloudCamView, new FrameLayout.LayoutParams(-1, -1));
         } catch (Throwable t) {
-            cloudRenderer = null;
+            cloudCamView = null;
         }
         cloudCamStatus = tv("等待连接…", 12, Color.WHITE, false);
         FrameLayout.LayoutParams csp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
@@ -765,8 +754,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     ScheduledExecutorService cloudSched;
     CloudLive cloudLive;
     String cloudLiveSn = "";
-    org.webrtc.EglBase cloudEgl;
-    org.webrtc.SurfaceViewRenderer cloudRenderer;
+    TutkCamView cloudCamView;
     JSONObject cloudDevObj;
     TextView cloudInfoTxt, cloudCamStatus, cloudHintTxt;
 
