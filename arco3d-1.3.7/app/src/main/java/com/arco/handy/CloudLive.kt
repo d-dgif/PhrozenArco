@@ -66,6 +66,19 @@ class CloudLive(context: Context) {
     private var targetAttempt = 0
     private var waitStart = 0L
     private var sessionActive = false
+    // —— 诊断信息（显示在状态文字里，方便排查“连不上”） ——
+    private var startCands: List<String> = emptyList()
+    private var startOkId = ""
+    private var iceCount = 0
+    private var sigState = "未连接"
+    private var offerCount = 0
+    private var lastTarget = ""
+    private var lastJoinAt = 0L
+    private var rxEvents = 0
+    private var lastRx = ""
+    private var gotRemoteOffer = false
+    private var retriggered = false
+    private var retriggerAtSec = -1
     private var shotSeq = 0
     private val shots = ConcurrentHashMap<String, Shot>()
 
@@ -109,9 +122,11 @@ class CloudLive(context: Context) {
         this.roomId = "device-" + sn
         val dev = device.optJSONObject("device")
         val cands = ArrayList<String>()
-        str(device, "id").takeIf { it.isNotEmpty() }?.let { cands.add(it) }
-        (if (dev != null) str(dev, "moduleID") else "").takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
+        // 官方 App 的 start_webrtc 用的设备标识是 device.moduleID（不是列表的 id），所以优先用它
+        (if (dev != null) str(dev, "moduleID") else "").takeIf { it.isNotEmpty() }?.let { cands.add(it) }
+        str(device, "id").takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
         sn.takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
+        startCands = cands
         h.post { doStart(cands) }
     }
 
@@ -119,28 +134,36 @@ class CloudLive(context: Context) {
         if (stopped) return
         try {
             setStatus("正在请求官方云开流…")
-            var data: JSONObject? = null
+            val ice = JSONArray()
+            val seen = HashSet<String>()
             var lastErr: String? = null
             for (cid in cands) {
                 try {
-                    data = CloudApi.startWebRtc(token, cid)
-                    break
+                    val d = CloudApi.startWebRtc(token, cid)
+                    if (startOkId.isEmpty()) startOkId = cid
+                    val arr = iceServersOf(d)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        if (seen.add(o.toString())) ice.put(o)
+                    }
+                    Log.i(TAG, "start_webrtc($cid) ok, ice=" + arr.length())
+                    if (ice.length() > 0) break
                 } catch (e: Exception) {
                     lastErr = e.message ?: e.javaClass.simpleName
                     Log.w(TAG, "start_webrtc($cid) failed: $lastErr")
                 }
             }
-            if (data == null) {
+            if (startOkId.isEmpty()) {
                 setStatus("开流失败：" + (lastErr ?: "未知错误"))
                 return
             }
-            val ice = iceServersOf(data)
+            iceCount = ice.length()
             if (stopped) return
             waitStart = SystemClock.elapsedRealtime()
             sessionActive = true
-            setStatus("已通知官方云开流，打印机准备中（约 20–40 秒）…")
+            setStatus("已通知官方云开流（" + (if (iceCount > 0) "拿到中继" else "无中继") + "），打印机准备中（约 20–40 秒）…")
             setupPeer(ice)
-            h.postDelayed({ if (!stopped) connectSignal() }, 1500)
+            h.postDelayed({ if (!stopped) connectSignal() }, 1200)
         } catch (t: Throwable) {
             Log.e(TAG, "start failed", t)
             setStatus("实时画面启动失败：" + (t.message ?: t.javaClass.simpleName))
@@ -163,21 +186,45 @@ class CloudLive(context: Context) {
             opts.timeout = 10000
             val s = IO.socket(URI(SIGNAL_URL), opts)
             socket = s
+            try {
+                s.onAnyIncoming { args ->
+                    try {
+                        val first = args.firstOrNull()?.toString() ?: ""
+                        val preview = (if (args.size > 1) args[1]?.toString() else first)?.replace("\n", " ")?.take(60) ?: ""
+                        val label = if (args.size > 1) first else "pkt"
+                        h.post {
+                            rxEvents++
+                            lastRx = label + (if (preview.isNotEmpty()) " " + preview else "")
+                            Log.i(TAG, "rx " + label + " " + preview)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            } catch (_: Throwable) {
+            }
             s.on(Socket.EVENT_CONNECT) {
                 if (stopped) return@on
+                sigState = "已连 /webrtc"
                 try {
                     s.emit("join-room", JSONObject().put("roomId", roomId))
+                    lastJoinAt = SystemClock.elapsedRealtime()
                 } catch (_: Throwable) {
                 }
-                h.postDelayed({ if (!stopped && !answered) sendOffer() }, 500)
+                h.postDelayed({ if (!stopped && !answered) sendOffer() }, 300)
                 h.removeCallbacks(waitTicker)
                 h.post(waitTicker)
             }
             s.on(Socket.EVENT_DISCONNECT) {
-                if (!stopped) setStatus("信令断开，正在重连…")
+                sigState = "已断开"
+                if (!stopped) h.post { refreshWaiting("信令断开，正在重连…") }
             }
             s.on(Socket.EVENT_CONNECT_ERROR) { args ->
-                if (!stopped) setStatus("信令连接失败：" + (args.firstOrNull()?.toString() ?: "") + "，稍后自动重试")
+                sigState = "连接失败"
+                if (!stopped) {
+                    val em = (args.firstOrNull() as? JSONObject)?.optString("message", "")
+                        ?: args.firstOrNull()?.toString() ?: ""
+                    h.post { refreshWaiting("信令连接失败：" + em) }
+                }
             }
             s.on("webrtc-answer") { args -> h.post { handleAnswer(args.firstOrNull()) } }
             s.on("webrtc-offer") { args -> h.post { handleRemoteOffer(args.firstOrNull()) } }
@@ -324,7 +371,7 @@ class CloudLive(context: Context) {
         }, constraints)
     }
 
-    private fun currentTarget(): String = if (targetAttempt == 0) sn else roomId
+    private fun currentTarget(): String = if (targetAttempt % 2 == 0) sn else roomId
 
     private fun elapsedSec(): Int = ((SystemClock.elapsedRealtime() - waitStart) / 1000).toInt()
 
@@ -341,45 +388,87 @@ class CloudLive(context: Context) {
                 .put("targetPeerId", currentTarget())
                 .put("offer", offer)
             s.emit("webrtc-offer", payload)
+            offerCount++
+            lastTarget = currentTarget()
         } catch (t: Throwable) {
             Log.w(TAG, "emit offer", t)
         }
         h.removeCallbacks(retryOffer)
-        h.postDelayed(retryOffer, 8000)
+        h.postDelayed(retryOffer, 6000)
     }
 
-    // 打印机上线慢（官方 App 也要等 ~30 秒）：每隔 8 秒重新发一次 offer，两种对端地址轮流试
+    // 打印机上线慢（官方 App 也要等 20–40 秒）：每 6 秒重发 offer，对端地址 sn / device-sn 轮流试；
+    // 15 秒还没动静就再发一次 start_webrtc 把打印机重新叫醒
     private val retryOffer = Runnable {
         if (stopped || answered) return@Runnable
-        targetAttempt = (targetAttempt + 1) % 2
-        if (elapsedSec() > MAX_WAIT_SEC) {
-            setStatus("等了 " + elapsedSec() + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
+        targetAttempt++
+        val sec = elapsedSec()
+        if (sec > MAX_WAIT_SEC) {
+            refreshWaiting("等了 " + sec + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
             return@Runnable
+        }
+        if (!retriggered && sec >= 15) {
+            retriggered = true
+            retriggerAtSec = sec
+            retriggerStart()
         }
         sendOffer()
     }
 
-    // 信令连上后：每 4 秒重新 join-room 一次并刷新等待状态
+    private fun retriggerStart() {
+        val ids = startCands
+        if (ids.isEmpty()) return
+        try {
+            for (cid in ids) {
+                try {
+                    CloudApi.startWebRtc(token, cid)
+                    break
+                } catch (_: Exception) {
+                }
+            }
+            Log.i(TAG, "start_webrtc retriggered")
+        } catch (_: Throwable) {
+        }
+    }
+
+    // 信令连上后：每 3 秒刷新等待状态；每 12 秒补一次 join-room
     private val waitTicker = object : Runnable {
         override fun run() {
             if (stopped || answered) return
             val s = socket ?: return
             val sec = elapsedSec()
             if (!s.connected()) {
-                h.postDelayed(this, 4000)
+                h.postDelayed(this, 3000)
                 return
             }
-            try {
-                s.emit("join-room", JSONObject().put("roomId", roomId))
-            } catch (_: Throwable) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastJoinAt > 12000) {
+                try {
+                    s.emit("join-room", JSONObject().put("roomId", roomId))
+                    lastJoinAt = now
+                } catch (_: Throwable) {
+                }
             }
             if (sec > MAX_WAIT_SEC) {
-                setStatus("等了 " + sec + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
+                refreshWaiting("等了 " + sec + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
                 return
             }
-            setStatus("等待打印机推流…（已等 " + sec + " 秒，官方 App 一般也要 20–40 秒）")
-            h.postDelayed(this, 4000)
+            refreshWaiting("等待打印机推流…（已等 " + sec + " 秒，官方 App 一般也要 20–40 秒）")
+            h.postDelayed(this, 3000)
         }
+    }
+
+    private fun refreshWaiting(head: String) {
+        val sb = StringBuilder(head)
+        sb.append("\n开流:").append(if (startOkId.isEmpty()) "无" else startOkId.takeLast(8))
+            .append(" 中继:").append(iceCount)
+            .append(" 信令:").append(sigState)
+        sb.append("\n房间:").append(roomId).append(" 已join:").append((SystemClock.elapsedRealtime() - lastJoinAt) / 1000).append("s前")
+        sb.append("\n已发offer:").append(offerCount).append(" 目标:").append(lastTarget)
+        if (retriggerAtSec > 0) sb.append(" 重开流:").append(retriggerAtSec).append("s")
+        sb.append("\n收到事件:").append(rxEvents)
+        if (lastRx.isNotEmpty()) sb.append(" 最近:").append(lastRx)
+        setStatus(sb.toString())
     }
 
     private fun handleAnswer(arg: Any?) {
@@ -437,6 +526,7 @@ class CloudLive(context: Context) {
         val sdp = offerObj.optString("sdp", "")
         if (sdp.isEmpty()) return
         val fromPeer = obj.optString("fromPeerId", "")
+        gotRemoteOffer = true
         val p = pc ?: return
         val state = p.signalingState()
         if (state == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
@@ -673,7 +763,7 @@ class CloudLive(context: Context) {
     companion object {
         private const val TAG = "CloudLive"
         private const val SIGNAL_URL = "wss://device.phrozen3d.com/webrtc"
-        private const val MAX_WAIT_SEC = 150
+        private const val MAX_WAIT_SEC = 180
 
         @Volatile private var factory: PeerConnectionFactory? = null
         @Volatile private var factoryEgl: EglBase? = null
