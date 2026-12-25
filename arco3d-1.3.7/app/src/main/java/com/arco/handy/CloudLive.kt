@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import io.socket.client.IO
@@ -63,6 +64,8 @@ class CloudLive(context: Context) {
     private var dataOpen = false
     private var answered = false
     private var targetAttempt = 0
+    private var waitStart = 0L
+    private var sessionActive = false
     private var shotSeq = 0
     private val shots = ConcurrentHashMap<String, Shot>()
 
@@ -133,9 +136,11 @@ class CloudLive(context: Context) {
             }
             val ice = iceServersOf(data)
             if (stopped) return
-            setStatus("打印机准备推流中…")
+            waitStart = SystemClock.elapsedRealtime()
+            sessionActive = true
+            setStatus("已通知官方云开流，打印机准备中（约 20–40 秒）…")
             setupPeer(ice)
-            h.postDelayed({ if (!stopped) connectSignal() }, 2500)
+            h.postDelayed({ if (!stopped) connectSignal() }, 1500)
         } catch (t: Throwable) {
             Log.e(TAG, "start failed", t)
             setStatus("实时画面启动失败：" + (t.message ?: t.javaClass.simpleName))
@@ -160,20 +165,22 @@ class CloudLive(context: Context) {
             socket = s
             s.on(Socket.EVENT_CONNECT) {
                 if (stopped) return@on
-                setStatus("信令已连接，等待打印机…")
                 try {
                     s.emit("join-room", JSONObject().put("roomId", roomId))
                 } catch (_: Throwable) {
                 }
-                h.postDelayed({ if (!stopped) sendOffer() }, 600)
+                h.postDelayed({ if (!stopped && !answered) sendOffer() }, 500)
+                h.removeCallbacks(waitTicker)
+                h.post(waitTicker)
             }
             s.on(Socket.EVENT_DISCONNECT) {
                 if (!stopped) setStatus("信令断开，正在重连…")
             }
             s.on(Socket.EVENT_CONNECT_ERROR) { args ->
-                if (!stopped) setStatus("信令连接失败：" + (args.firstOrNull()?.toString() ?: ""))
+                if (!stopped) setStatus("信令连接失败：" + (args.firstOrNull()?.toString() ?: "") + "，稍后自动重试")
             }
             s.on("webrtc-answer") { args -> h.post { handleAnswer(args.firstOrNull()) } }
+            s.on("webrtc-offer") { args -> h.post { handleRemoteOffer(args.firstOrNull()) } }
             s.on("webrtc-ice-candidate") { args -> h.post { handleRemoteIce(args.firstOrNull()) } }
             s.connect()
         } catch (t: Throwable) {
@@ -319,6 +326,8 @@ class CloudLive(context: Context) {
 
     private fun currentTarget(): String = if (targetAttempt == 0) sn else roomId
 
+    private fun elapsedSec(): Int = ((SystemClock.elapsedRealtime() - waitStart) / 1000).toInt()
+
     private fun sendOffer() {
         if (stopped || answered) return
         val p = pc ?: return
@@ -336,16 +345,41 @@ class CloudLive(context: Context) {
             Log.w(TAG, "emit offer", t)
         }
         h.removeCallbacks(retryOffer)
-        h.postDelayed(retryOffer, 7000)
+        h.postDelayed(retryOffer, 8000)
     }
 
+    // 打印机上线慢（官方 App 也要等 ~30 秒）：每隔 8 秒重新发一次 offer，两种对端地址轮流试
     private val retryOffer = Runnable {
         if (stopped || answered) return@Runnable
-        if (targetAttempt == 0) {
-            targetAttempt = 1
-            setStatus("打印机还没回应，换一种地址重试…")
+        targetAttempt = (targetAttempt + 1) % 2
+        if (elapsedSec() > MAX_WAIT_SEC) {
+            setStatus("等了 " + elapsedSec() + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
+            return@Runnable
         }
         sendOffer()
+    }
+
+    // 信令连上后：每 4 秒重新 join-room 一次并刷新等待状态
+    private val waitTicker = object : Runnable {
+        override fun run() {
+            if (stopped || answered) return
+            val s = socket ?: return
+            val sec = elapsedSec()
+            if (!s.connected()) {
+                h.postDelayed(this, 4000)
+                return
+            }
+            try {
+                s.emit("join-room", JSONObject().put("roomId", roomId))
+            } catch (_: Throwable) {
+            }
+            if (sec > MAX_WAIT_SEC) {
+                setStatus("等了 " + sec + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
+                return
+            }
+            setStatus("等待打印机推流…（已等 " + sec + " 秒，官方 App 一般也要 20–40 秒）")
+            h.postDelayed(this, 4000)
+        }
     }
 
     private fun handleAnswer(arg: Any?) {
@@ -354,9 +388,11 @@ class CloudLive(context: Context) {
         val ans = obj.optJSONObject("answer") ?: obj
         val sdp = ans.optString("sdp", "")
         if (sdp.isEmpty()) return
+        val p = pc ?: return
+        if (p.signalingState() != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) return
         answered = true
         h.removeCallbacks(retryOffer)
-        val p = pc ?: return
+        h.removeCallbacks(waitTicker)
         p.setRemoteDescription(object : SdpObserver {
             override fun onCreateSuccess(p0: SessionDescription?) {}
             override fun onSetSuccess() {
@@ -391,6 +427,91 @@ class CloudLive(context: Context) {
             pc?.addIceCandidate(IceCandidate(mid, idx, sdp))
         } catch (_: Throwable) {
         }
+    }
+
+    // 打印机也可能主动发 offer 过来（官方 App 同样会应答它）
+    private fun handleRemoteOffer(arg: Any?) {
+        if (stopped || answered) return
+        val obj = toJson(arg) ?: return
+        val offerObj = obj.optJSONObject("offer") ?: obj
+        val sdp = offerObj.optString("sdp", "")
+        if (sdp.isEmpty()) return
+        val fromPeer = obj.optString("fromPeerId", "")
+        val p = pc ?: return
+        val state = p.signalingState()
+        if (state == PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+            // 我们已经发过 offer：先 rollback 再收对端的 offer（Unified Plan 支持）
+            try {
+                p.setLocalDescription(object : SdpObserver {
+                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                    override fun onSetSuccess() {
+                        applyRemoteOffer(p, sdp, fromPeer)
+                    }
+
+                    override fun onCreateFailure(p0: String?) {}
+                    override fun onSetFailure(p0: String?) {
+                        Log.w(TAG, "rollback failed: $p0")
+                    }
+                }, SessionDescription(SessionDescription.Type.ROLLBACK, ""))
+            } catch (t: Throwable) {
+                Log.w(TAG, "rollback", t)
+            }
+        } else {
+            applyRemoteOffer(p, sdp, fromPeer)
+        }
+    }
+
+    private fun applyRemoteOffer(p: PeerConnection, sdp: String, fromPeer: String) {
+        if (stopped) return
+        p.setRemoteDescription(object : SdpObserver {
+            override fun onCreateSuccess(p0: SessionDescription?) {}
+            override fun onSetSuccess() {
+                setStatus("收到打印机的应答请求，正在建立视频…")
+                val constraints = MediaConstraints()
+                p.createAnswer(object : SdpObserver {
+                    override fun onCreateSuccess(desc: SessionDescription?) {
+                        if (desc == null || stopped) return
+                        p.setLocalDescription(object : SdpObserver {
+                            override fun onCreateSuccess(p0: SessionDescription?) {}
+                            override fun onSetSuccess() {
+                                answered = true
+                                h.removeCallbacks(retryOffer)
+                                h.removeCallbacks(waitTicker)
+                                val local = p.localDescription ?: return
+                                val s = socket ?: return
+                                try {
+                                    val payload = JSONObject()
+                                        .put("roomId", roomId)
+                                        .put("targetPeerId", if (fromPeer.isEmpty()) roomId else fromPeer)
+                                        .put("answer", JSONObject().put("type", "answer").put("sdp", local.description))
+                                    s.emit("webrtc-answer", payload)
+                                    setStatus("已回应打印机，等待视频…")
+                                } catch (t: Throwable) {
+                                    Log.w(TAG, "emit answer", t)
+                                }
+                            }
+
+                            override fun onCreateFailure(p0: String?) {}
+                            override fun onSetFailure(p0: String?) {
+                                setStatus("本地应答设置失败：" + p0)
+                            }
+                        }, desc)
+                    }
+
+                    override fun onSetSuccess() {}
+                    override fun onCreateFailure(p0: String?) {
+                        setStatus("创建应答失败：" + p0)
+                    }
+
+                    override fun onSetFailure(p0: String?) {}
+                }, constraints)
+            }
+
+            override fun onCreateFailure(p0: String?) {}
+            override fun onSetFailure(p0: String?) {
+                setStatus("处理打印机请求失败：" + p0)
+            }
+        }, SessionDescription(SessionDescription.Type.OFFER, sdp))
     }
 
     private fun handleDcMessage(text: String) {
@@ -552,6 +673,7 @@ class CloudLive(context: Context) {
     companion object {
         private const val TAG = "CloudLive"
         private const val SIGNAL_URL = "wss://device.phrozen3d.com/webrtc"
+        private const val MAX_WAIT_SEC = 150
 
         @Volatile private var factory: PeerConnectionFactory? = null
         @Volatile private var factoryEgl: EglBase? = null
