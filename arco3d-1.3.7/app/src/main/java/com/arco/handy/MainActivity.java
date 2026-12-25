@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.content.ComponentName;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.DialogInterface;
@@ -20,6 +21,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
+import android.provider.MediaStore;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -51,6 +53,7 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -64,6 +67,7 @@ import java.net.URLEncoder;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -130,6 +134,574 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     TextView camStatus;
     TextView camLive, camLite;
 
+    // ---------- 设备页：官方服务器（Phrozen 官方云）模式 ----------
+    String cloudToken() {
+        return getSharedPreferences(CLOUD_PREFS, MODE_PRIVATE).getString("token", "");
+    }
+
+    boolean cloudOn() {
+        JSONObject o = cur();
+        return o != null && o.optBoolean("cloudOn", false);
+    }
+
+    void toggleCloud() {
+        JSONObject o = cur();
+        if (o == null) return;
+        if (cloudOn()) {
+            try { o.put("cloudOn", false); } catch (Exception ignore) { }
+            savePrefs();
+            toast("已关闭官方服务器，回到本地连接");
+            setTab(TAB_DEVICE);
+            return;
+        }
+        if (cloudToken().length() == 0) {
+            toast("先登录 Phrozen 官方云并绑定这台打印机，回来再开这个开关");
+            startActivity(new Intent(MainActivity.this, CloudActivity.class));
+            return;
+        }
+        try { o.put("cloudOn", true); } catch (Exception ignore) { }
+        savePrefs();
+        toast("「" + o.optString("name", "Arco") + "」已切到官方服务器");
+        setTab(TAB_DEVICE);
+    }
+
+    void cloudTeardown() {
+        stopCloudPolling();
+        stopCloudLive();
+        cloudDevObj = null;
+        cloudInfoTxt = null;
+        cloudCamStatus = null;
+        cloudHintTxt = null;
+        if (cloudRenderer != null) {
+            try { cloudRenderer.release(); } catch (Throwable ignore) { }
+            cloudRenderer = null;
+        }
+        if (cloudEgl != null) {
+            try { cloudEgl.release(); } catch (Throwable ignore) { }
+            cloudEgl = null;
+        }
+    }
+
+    void stopCloudLive() {
+        CloudLive l = cloudLive;
+        cloudLive = null;
+        cloudLiveSn = "";
+        if (l != null) { try { l.stop(); } catch (Throwable ignore) { } }
+        if (cloudRenderer != null) { try { cloudRenderer.clearImage(); } catch (Throwable ignore) { } }
+    }
+
+    void startCloudLive() {
+        if (tab != TAB_DEVICE || !cloudOn()) return;
+        if (cloudRenderer == null) return;
+        final JSONObject d = cloudDevObj;
+        if (d == null) return;
+        final String sn = optS(d, "sn");
+        if (cloudLive != null && sn.equals(cloudLiveSn)) return;
+        stopCloudLive();
+        final String tk = cloudToken();
+        if (tk.length() == 0) return;
+        cloudLiveSn = sn;
+        if (cloudCamStatus != null) {
+            cloudCamStatus.setText("正在连接官方云画面…");
+            cloudCamStatus.setVisibility(View.VISIBLE);
+        }
+        final CloudLive l = new CloudLive(this);
+        cloudLive = l;
+        l.start(tk, d, new CloudLive.Callback() {
+            public void onStatus(final String text) {
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (cloudCamStatus != null && cloudLive == l) {
+                            cloudCamStatus.setText(text);
+                            cloudCamStatus.setVisibility(View.VISIBLE);
+                        }
+                    }
+                });
+            }
+
+            public void onVideoTrack(final org.webrtc.VideoTrack track) {
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (cloudRenderer != null && cloudLive == l) {
+                            try { track.addSink(cloudRenderer); } catch (Throwable ignore) { }
+                            if (cloudCamStatus != null) cloudCamStatus.setVisibility(View.GONE);
+                        }
+                    }
+                });
+            }
+
+            public void onScreenshot(final Bitmap bmp, final String err) {
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (cloudLive != l) return;
+                        if (bmp == null) toast("截图失败：" + (err == null ? "未知错误" : err));
+                        else showShotDialog(bmp);
+                    }
+                });
+            }
+        });
+    }
+
+    void deviceCloudPage() {
+        header();
+
+        // 状态卡（官方云数据）
+        LinearLayout c1 = card();
+        ring = new RingView(this);
+        c1.addView(ring, new LinearLayout.LayoutParams(-1, dp(238)));
+        fileNow = tv("连接官方云中…", 12, SUB, false);
+        fileNow.setGravity(Gravity.CENTER);
+        fileNow.setSingleLine(true);
+        fileNow.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        c1.addView(fileNow);
+        gap(12);
+
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        elapsed = tile(r1, "已打印");
+        left = tile(r1, "剩余");
+        filament = tile(r2, "层数");
+        msg = tile(r2, "状态");
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+        rp.bottomMargin = dp(10);
+        c1.addView(r1, rp);
+        c1.addView(r2);
+
+        cloudInfoTxt = tv("", 11, SUB, false);
+        cloudInfoTxt.setPadding(0, dp(8), 0, 0);
+        c1.addView(cloudInfoTxt);
+
+        LinearLayout ops = new LinearLayout(this);
+        ops.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams opTop = new LinearLayout.LayoutParams(-1, -2);
+        opTop.topMargin = dp(14);
+        ops.setLayoutParams(opTop);
+        btnPause = btn("暂停打印", WARN, 0x24FFAB00, 0x55CC8A00);
+        btnStop = btn("取消打印", ERRC, 0x1FD9364A, 0x55D9364A);
+        btnPause.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        btnStop.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        LinearLayout.LayoutParams op1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        op1.rightMargin = dp(5);
+        op1.topMargin = 0;
+        LinearLayout.LayoutParams op2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        op2.leftMargin = dp(5);
+        op2.topMargin = 0;
+        ops.addView(btnPause, op1);
+        ops.addView(btnStop, op2);
+        c1.addView(ops);
+        addCard(c1);
+
+        btnPause.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boolean paused = "继续打印".contentEquals(btnPause.getText());
+                cloudAct(paused ? "resume" : "pause", paused ? "继续" : "暂停");
+            }
+        });
+        btnStop.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("取消打印？")
+                        .setMessage("会把停止指令发给官方云，已打印的部分作废且无法恢复。")
+                        .setPositiveButton("停止", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) { cloudAct("stop", "停止"); }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            }
+        });
+
+        // 摄像头：官方 WebRTC 实时画面 + 截图
+        LinearLayout c2 = card();
+        LinearLayout ch = new LinearLayout(this);
+        ch.setOrientation(LinearLayout.HORIZONTAL);
+        ch.setGravity(Gravity.CENTER_VERTICAL);
+        ch.addView(tv("摄像头 · 官方实时画面", 13, SUB, false), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView shotBtn = tv("截图", 12, ACCENT, true);
+        shotBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        shotBtn.setBackground(bgdc(CARD2, 10, LINEC));
+        LinearLayout.LayoutParams sbp = new LinearLayout.LayoutParams(-2, -2);
+        sbp.rightMargin = dp(6);
+        ch.addView(shotBtn, sbp);
+        TextView recBtn = tv("重连", 12, SUB, false);
+        recBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        recBtn.setBackground(bgdc(CARD2, 10, LINEC));
+        ch.addView(recBtn);
+        c2.addView(ch);
+        gap(8);
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackground(bgdc(0xFF000000, 12, LINEC));
+        try {
+            cloudEgl = org.webrtc.EglBase.create();
+            cloudRenderer = new org.webrtc.SurfaceViewRenderer(this);
+            cloudRenderer.init(cloudEgl.getEglBaseContext(), null);
+            cloudRenderer.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT);
+            cloudRenderer.setEnableHardwareScaler(true);
+            fire(cloudRenderer, "setBackgroundColor", new Class[]{int.class}, new Object[]{0xFF000000});
+            frame.addView(cloudRenderer, new FrameLayout.LayoutParams(-1, -1));
+        } catch (Throwable t) {
+            cloudRenderer = null;
+        }
+        cloudCamStatus = tv("等待连接…", 12, Color.WHITE, false);
+        FrameLayout.LayoutParams csp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+        frame.addView(cloudCamStatus, csp);
+        c2.addView(frame, new LinearLayout.LayoutParams(-1, dp(220)));
+
+        c2.addView(tv("官方云的实时画面和截图走打印机的远程推流，机器离线或没开远程控制时没有画面。", 11, SUB, false));
+        addCard(c2);
+
+        shotBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { if (cloudLive != null) cloudLive.requestScreenshot(); else toast("画面还没连接"); }
+        });
+        recBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                stopCloudLive();
+                if (cloudDevObj == null) startCloudPolling();
+                else startCloudLive();
+                toast("正在重连官方云画面…");
+            }
+        });
+
+        // 连接/匹配提示卡
+        LinearLayout hint = card();
+        cloudHintTxt = tv("正在通过官方服务器读取这台打印机的状态…", 12, SUB, false);
+        cloudHintTxt.setLineSpacing(0, 1.25f);
+        hint.addView(cloudHintTxt);
+        gap(8);
+        LinearLayout hr = new LinearLayout(this);
+        hr.setOrientation(LinearLayout.HORIZONTAL);
+        TextView goLogin = tv("打开官方云（登录 / 绑定）", 12, ACCENT, true);
+        goLogin.setPadding(0, dp(4), dp(8), dp(4));
+        goLogin.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { startActivity(new Intent(MainActivity.this, CloudActivity.class)); }
+        });
+        TextView pickDev = tv("选择对应的官方云设备", 12, ACCENT, true);
+        pickDev.setGravity(Gravity.RIGHT);
+        pickDev.setPadding(dp(8), dp(4), 0, dp(4));
+        pickDev.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { cloudPickDialog(); }
+        });
+        hr.addView(goLogin, new LinearLayout.LayoutParams(0, -2, 1f));
+        hr.addView(pickDev, new LinearLayout.LayoutParams(-2, -2));
+        hint.addView(hr);
+        addCard(hint);
+
+        cloudResetUi("连接官方云中…");
+        startCloudPolling();
+    }
+
+    void cloudResetUi(String label) {
+        if (ring == null || chip == null) return;
+        ring.setProgress(0f);
+        chip.setText("官方云");
+        chip.setTextColor(SUB);
+        chip.setBackground(bgd(CARD2, LINEC));
+        fileNow.setText(label);
+        elapsed.setText("—");
+        left.setText("—");
+        filament.setText("—");
+        msg.setText("—");
+        if (btnPause != null) { btnPause.setText("暂停打印"); btnPause.setEnabled(false); btnPause.setAlpha(0.45f); }
+        if (btnStop != null) { btnStop.setEnabled(false); btnStop.setAlpha(0.45f); }
+        if (cloudInfoTxt != null) cloudInfoTxt.setText("");
+    }
+
+    void setCloudHint(final String t) {
+        Runnable r = new Runnable() {
+            public void run() { if (cloudHintTxt != null) cloudHintTxt.setText(t); }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run(); else ui.post(r);
+    }
+
+    void startCloudPolling() {
+        stopCloudPolling();
+        if (tab != TAB_DEVICE || !cloudOn()) return;
+        final String tk = cloudToken();
+        if (tk.length() == 0) {
+            setCloudHint("还没登录官方云账号。点下面的「打开官方云」登录，并把这台「"
+                    + (cur() == null ? "" : cur().optString("name", "Arco")) + "」对应的打印机绑定好。");
+            if (cloudCamStatus != null) { cloudCamStatus.setText("未登录官方云"); cloudCamStatus.setVisibility(View.VISIBLE); }
+            return;
+        }
+        cloudSched = Executors.newSingleThreadScheduledExecutor();
+        cloudSched.scheduleWithFixedDelay(new Runnable() {
+            public void run() { cloudPollOnce(); }
+        }, 0, 3, TimeUnit.SECONDS);
+    }
+
+    void stopCloudPolling() {
+        if (cloudSched != null) { cloudSched.shutdownNow(); cloudSched = null; }
+    }
+
+    void cloudPollOnce() {
+        final String tk = cloudToken();
+        if (tk.length() == 0) return;
+        final JSONObject p = cur();
+        if (p == null) return;
+        try {
+            List<JSONObject> ds = CloudApi.INSTANCE.devices(tk);
+            JSONObject dev = matchCloudDevice(ds, p);
+            final JSONObject fdev = dev;
+            ui.post(new Runnable() {
+                public void run() {
+                    if (tab != TAB_DEVICE || !cloudOn() || cur() != p) return;
+                    if (fdev == null) {
+                        cloudDevObj = null;
+                        cloudResetUi("没找到对应的官方云设备");
+                        setCloudHint("官方云里没有找到和这台「" + p.optString("name", "Arco")
+                                + "」同名的打印机。\n请把官方 App 里这台机器的名字改成一样（arco1 ↔ arco1），再点「选择对应的官方云设备」手动指定。");
+                        return;
+                    }
+                    cloudDevObj = fdev;
+                    cloudSaveBinding(p, fdev);
+                    applyCloud(fdev);
+                }
+            });
+        } catch (final Exception e) {
+            final String em = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+            final boolean expired = (e instanceof CloudApi.ApiException)
+                    && ((((CloudApi.ApiException) e).getBizStatus() == 5)
+                    || (((CloudApi.ApiException) e).getHttpCode() == 401)
+                    || (((CloudApi.ApiException) e).getHttpCode() == 403));
+            ui.post(new Runnable() {
+                public void run() {
+                    if (tab != TAB_DEVICE || !cloudOn()) return;
+                    if (expired) {
+                        cloudResetUi("官方云登录已过期");
+                        setCloudHint("官方云登录已过期：点「打开官方云」重新登录。");
+                    } else if (cloudDevObj == null) {
+                        setCloudHint("官方云连接失败：" + em + "\n（每 3 秒自动重试）");
+                    } else {
+                        setCloudHint("官方云刷新失败：" + em + "\n（每 3 秒自动重试）");
+                    }
+                }
+            });
+        }
+    }
+
+    JSONObject matchCloudDevice(List<JSONObject> ds, JSONObject p) {
+        String want = p.optString("cloudDev", "");
+        if (want.length() > 0) {
+            for (JSONObject d : ds)
+                if (want.equals(optS(d, "id")) || want.equals(optS(d, "sn"))) return d;
+        }
+        String pn = p.optString("name", "").trim();
+        if (pn.length() > 0) {
+            for (JSONObject d : ds) {
+                if (pn.equalsIgnoreCase(optS(d, "name").trim())) return d;
+                JSONObject dev = d.optJSONObject("device");
+                if (dev != null && pn.equalsIgnoreCase(optS(dev, "name").trim())) return d;
+            }
+        }
+        return null;
+    }
+
+    void cloudSaveBinding(JSONObject p, JSONObject d) {
+        String id = optS(d, "id"), sn = optS(d, "sn");
+        if (id.length() == 0) return;
+        if (!id.equals(p.optString("cloudDev", "")) || !sn.equals(p.optString("cloudSn", ""))) {
+            try { p.put("cloudDev", id); p.put("cloudSn", sn); } catch (Exception ignore) { }
+            savePrefs();
+        }
+    }
+
+    void cloudPickDialog() {
+        final String tk = cloudToken();
+        if (tk.length() == 0) { toast("先登录 Phrozen 官方云"); return; }
+        toast("正在拉取官方云设备…");
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    final List<JSONObject> ds = CloudApi.INSTANCE.devices(tk);
+                    ui.post(new Runnable() { public void run() { showCloudPick(ds); } });
+                } catch (final Exception e) {
+                    ui.post(new Runnable() { public void run() { toast("拉取失败：" + e.getMessage()); } });
+                }
+            }
+        }).start();
+    }
+
+    void showCloudPick(final List<JSONObject> ds) {
+        final JSONObject p = cur();
+        if (p == null || tab != TAB_DEVICE) return;
+        if (ds.isEmpty()) { toast("官方云里还没有绑定打印机，先去「打开官方云」扫码绑定"); return; }
+        String[] items = new String[ds.size()];
+        for (int i = 0; i < ds.size(); i++) {
+            JSONObject d = ds.get(i);
+            items[i] = optS(d, "name") + " · SN " + optS(d, "sn") + " · " + cloudStateLabel(optS(d, "state").toLowerCase(Locale.US));
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择「" + p.optString("name", "Arco") + "」对应的官方云设备")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        JSONObject dev = ds.get(w);
+                        try { p.put("cloudDev", optS(dev, "id")); p.put("cloudSn", optS(dev, "sn")); } catch (Exception ignore) { }
+                        savePrefs();
+                        cloudDevObj = null;
+                        stopCloudLive();
+                        stopCloudPolling();
+                        startCloudPolling();
+                        toast("已指定：" + optS(dev, "name") + " ↔ " + p.optString("name", "Arco"));
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    String cloudStateLabel(String st) {
+        if ("idle".equals(st)) return "空闲";
+        if ("print".equals(st)) return "打印中";
+        if ("pause".equals(st) || "pausing".equals(st)) return "已暂停";
+        if ("resumeprint".equals(st) || "resuming".equals(st)) return "继续中";
+        if ("prepareprint".equals(st)) return "准备打印";
+        if ("done".equals(st)) return "已完成";
+        if ("error".equals(st) || st.contains("detect")) return "异常";
+        if ("stop".equals(st) || "stopped".equals(st) || "cancel".equals(st) || "stophand".equals(st) || "stophandend".equals(st)) return "已停止";
+        if ("disconnect".equals(st)) return "离线";
+        return st == null || st.isEmpty() ? "未知" : st;
+    }
+
+    void applyCloud(JSONObject d) {
+        if (ring == null || chip == null || fileNow == null || btnPause == null) return;
+        String st = optS(d, "state").toLowerCase(Locale.US);
+        String label = cloudStateLabel(st);
+        int chipBg = CARD2, chipFg = SUB, chipStroke = LINEC;
+        if ("print".equals(st) || "prepareprint".equals(st) || "resumeprint".equals(st) || "resuming".equals(st)) {
+            chipBg = ACCENT; chipFg = 0xFFFFFFFF; chipStroke = ACCENT;
+        } else if ("pause".equals(st) || "pausing".equals(st)) {
+            chipBg = WARN; chipFg = 0xFFFFFFFF; chipStroke = WARN;
+        } else if ("done".equals(st)) {
+            chipBg = INFO; chipFg = Color.WHITE; chipStroke = INFO;
+        } else if ("error".equals(st) || st.contains("detect")) {
+            chipBg = ERRC; chipFg = Color.WHITE; chipStroke = ERRC;
+        }
+        chip.setText(label);
+        chip.setTextColor(chipFg);
+        chip.setBackground(bgd(chipBg, chipStroke));
+
+        String fn = optS(d, "fileName");
+        fileNow.setText(fn.length() > 0 ? fn : ("idle".equals(st) ? "未在打印" : label));
+
+        int curLayer = optI(d, "currentLayer"), totLayer = optI(d, "totalLayer");
+        int curTime = optI(d, "currentTime"), totTime = optI(d, "totalTime");
+        double p;
+        if (totLayer > 0) p = (double) curLayer / totLayer;
+        else if (totTime > 0) p = (double) curTime / totTime;
+        else p = "done".equals(st) ? 1 : 0;
+        p = Math.max(0, Math.min(1, p));
+        ring.setProgress((float) p);
+
+        elapsed.setText(curTime > 0 ? hm(curTime) : "—");
+        left.setText(totTime > 0 ? hm(Math.max(0, totTime - curTime)) : "—");
+        filament.setText(totLayer > 0 ? (curLayer + "/" + totLayer + " 层") : "—");
+        msg.setText(label);
+
+        boolean paused = "pause".equals(st) || "pausing".equals(st);
+        boolean canPause = "print".equals(st) || "prepareprint".equals(st) || "resumeprint".equals(st) || "resuming".equals(st);
+        boolean canStop = canPause || paused;
+        btnPause.setText(paused ? "继续打印" : "暂停打印");
+        btnPause.setEnabled(canPause || paused);
+        btnPause.setAlpha((canPause || paused) ? 1f : 0.45f);
+        btnStop.setEnabled(canStop);
+        btnStop.setAlpha(canStop ? 1f : 0.45f);
+
+        cloudInfoTxt.setText("官方服务器 · " + optS(d, "name") + " · SN " + optS(d, "sn")
+                + " · 每 3 秒刷新 " + new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date()));
+        setCloudHint("已通过官方服务器连接。这一页只有：状态进度、官方摄像头实时画面 / 截图、暂停 / 继续 / 停止。"
+                + "点动、温度、Z 偏移、灯光等请关掉「官方服务器」回到本地连接。");
+        startCloudLive();
+    }
+
+    void cloudAct(final String action, final String label) {
+        final JSONObject d = cloudDevObj;
+        final String tk = cloudToken();
+        if (d == null || tk.length() == 0) { toast("还没连上官方云设备"); return; }
+        final String id = optS(d, "id");
+        if (id.length() == 0) { toast("官方云设备缺少 id，无法操作"); return; }
+        toast("正在发送「" + label + "」…");
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    CloudApi.INSTANCE.control(tk, id, action);
+                    ui.post(new Runnable() { public void run() { toast(label + "指令已发送"); } });
+                    Thread.sleep(600);
+                    cloudPollOnce();
+                } catch (final Exception e) {
+                    final String em = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    ui.post(new Runnable() { public void run() { toast(label + "失败：" + em); } });
+                }
+            }
+        }).start();
+    }
+
+    void showShotDialog(final Bitmap bmp) {
+        ImageView iv = new ImageView(this);
+        iv.setAdjustViewBounds(true);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageBitmap(bmp);
+        int pad = dp(14);
+        iv.setPadding(pad, pad, pad, pad);
+        new AlertDialog.Builder(this)
+                .setTitle("官方云截图")
+                .setView(iv)
+                .setPositiveButton("保存到相册", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) { saveShot(bmp); }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    void saveShot(Bitmap bmp) {
+        String name = "arco_cloud_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".jpg";
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ARCO3D");
+                Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new Exception("相册不可写");
+                OutputStream os = getContentResolver().openOutputStream(uri);
+                bmp.compress(Bitmap.CompressFormat.JPEG, 92, os);
+                os.close();
+                toast("截图已保存到相册 Pictures/ARCO3D");
+            } else {
+                File dir = new File(getExternalFilesDir(null), "shots");
+                if (!dir.exists()) dir.mkdirs();
+                File f = new File(dir, name);
+                FileOutputStream fo = new FileOutputStream(f);
+                bmp.compress(Bitmap.CompressFormat.JPEG, 92, fo);
+                fo.close();
+                toast("截图已保存：" + f.getAbsolutePath());
+            }
+        } catch (Exception e) {
+            toast("保存失败：" + e.getMessage());
+        }
+    }
+
+    static String optS(JSONObject o, String k) {
+        if (o == null) return "";
+        Object v = o.opt(k);
+        if (v == null || v == JSONObject.NULL) return "";
+        return v.toString();
+    }
+
+    static int optI(JSONObject o, String k) {
+        if (o == null) return 0;
+        Object v = o.opt(k);
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v instanceof String) {
+            try { return Integer.parseInt(((String) v).trim()); } catch (Exception e) { return 0; }
+        }
+        return 0;
+    }
+
+    static void fire(Object target, String method, Class<?>[] types, Object[] args) {
+        try { target.getClass().getMethod(method, types).invoke(target, args); } catch (Throwable ignore) { }
+    }
+
     // ---------- 控制页 ----------
     int stepMm = 10;
     double zStep = 0.01;
@@ -187,6 +759,16 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     long camAutoAt = 0;
     javax.net.ssl.HttpsURLConnection camTlsConn;
     java.net.HttpURLConnection camConn;
+
+    // ---------- 官方服务器（设备页切换 → Phrozen 官方云） ----------
+    static final String CLOUD_PREFS = "arco_cloud";
+    ScheduledExecutorService cloudSched;
+    CloudLive cloudLive;
+    String cloudLiveSn = "";
+    org.webrtc.EglBase cloudEgl;
+    org.webrtc.SurfaceViewRenderer cloudRenderer;
+    JSONObject cloudDevObj;
+    TextView cloudInfoTxt, cloudCamStatus, cloudHintTxt;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -291,7 +873,14 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!printers.isEmpty() && tab == TAB_DEVICE) { startPolling(); camStart(); startPrintNotify(); }
+        if (!printers.isEmpty() && tab == TAB_DEVICE) {
+            if (cloudOn()) {
+                // 从官方云页面登录/绑定回来：重新匹配一次再连
+                if (cloudDevObj == null && cloudToken().length() > 0) setTab(TAB_DEVICE);
+                startCloudPolling();
+                startCloudLive();
+            } else { startPolling(); camStart(); startPrintNotify(); }
+        }
     }
 
     @Override
@@ -299,7 +888,15 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         super.onPause();
         stopPolling();
         camStop();
+        stopCloudPolling();
+        stopCloudLive();
         stopPreviewFollow();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        cloudTeardown();
     }
 
     // ---------- 偏好 ----------
@@ -415,6 +1012,11 @@ public class MainActivity extends androidx.activity.ComponentActivity {
                     if (c != null && c.optBoolean("auto", false)) camStart();
                 }
                 if (netTag == null) return;
+                if (cloudOn()) {
+                    netTag.setText("官方云");
+                    netTag.setTextColor(ACCENT);
+                    return;
+                }
                 netTag.setText(baseKind());
                 netTag.setTextColor("内网".equals(baseKind()) ? INFO : SUB);
             }
@@ -558,6 +1160,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         if (sliceHost != null) sliceHost.setVisibility(View.GONE);
         stopPolling();
         camStop();
+        cloudTeardown();
         stopMesh();
         stopPreviewFollow();
         pvView = null;
@@ -578,7 +1181,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
             navP.setTextColor(t == TAB_SLICE ? ACCENT : SUB);
             navS.setTextColor(t == TAB_SETTINGS ? ACCENT : SUB);
         }
-        if (t == TAB_DEVICE) devicePage();
+        if (t == TAB_DEVICE) { if (cloudOn()) deviceCloudPage(); else devicePage(); }
         else if (t == TAB_CONTROL) controlPage();
         else if (t == TAB_LEVEL) levelingPage();
         else if (t == TAB_SLICE) {
@@ -1211,7 +1814,8 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         content.addView(hd);
         gap(6);
 
-        netTag = tv(baseKind(), 11, "内网".equals(baseKind()) ? INFO : SUB, false);
+        boolean cOn = cloudOn();
+        netTag = tv(cOn ? "官方云" : baseKind(), 11, cOn ? ACCENT : ("内网".equals(baseKind()) ? INFO : SUB), false);
         netTag.setPadding(dp(9), dp(3), dp(9), dp(3));
         netTag.setBackground(bgdc(CARD2, 8, LINEC));
         LinearLayout tagRow = new LinearLayout(this);
@@ -1219,7 +1823,24 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         tagRow.setGravity(Gravity.CENTER_VERTICAL);
         tagRow.addView(netTag);
         content.addView(tagRow);
-        gap(2);
+        gap(8);
+
+        // 官方服务器切换（按这台打印机单独保存；每台机器的名字对应官方云里的同名设备）
+        LinearLayout cloudRow = new LinearLayout(this);
+        cloudRow.setOrientation(LinearLayout.HORIZONTAL);
+        cloudRow.setGravity(Gravity.CENTER_VERTICAL);
+        cloudRow.setPadding(dp(12), dp(7), dp(7), dp(7));
+        cloudRow.setBackground(bgdc(cOn ? 0x22E8466F : CARD2, 12, cOn ? 0x80E8466F : LINEC));
+        cloudRow.addView(tv("官方服务器", 12, cOn ? ACCENT : SUB, cOn), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView clSw = tv(cOn ? "开" : "关", 12, cOn ? Color.WHITE : TXT, true);
+        clSw.setPadding(dp(14), dp(5), dp(14), dp(5));
+        clSw.setBackground(cOn ? bgd(ACCENT, ACCENT) : bgdc(CARD2, 10, LINEC));
+        cloudRow.addView(clSw);
+        cloudRow.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { toggleCloud(); }
+        });
+        content.addView(cloudRow);
+        gap(4);
     }
 
     // ---------- 控制页 ----------
@@ -2631,7 +3252,7 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         cloudRow.addView(tv("Phrozen 官方云（试验）", 14, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
         cloudRow.addView(tv("打开 ›", 13, ACCENT, true));
         cloudCard.addView(cloudRow);
-        cloudCard.addView(tv("用 PhrozenGO 账号登录后，通过官方服务器看状态、暂停 / 继续 / 停止。官方云只提供这几项，点动、温度、Z 偏移等仍走 Moonraker。", 11, SUB, false));
+        cloudCard.addView(tv("用 PhrozenGO 账号登录并扫码绑定；绑定后在设备页打开「官方服务器」开关，就能看官方云的状态 / 实时画面 / 截图，并做暂停 / 继续 / 停止。", 11, SUB, false));
         cloudCard.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 startActivity(new Intent(MainActivity.this, CloudActivity.class));

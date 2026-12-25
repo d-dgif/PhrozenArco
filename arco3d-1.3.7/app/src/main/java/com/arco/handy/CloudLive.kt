@@ -1,0 +1,559 @@
+package com.arco.handy
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.Base64
+import android.util.Log
+import io.socket.client.IO
+import io.socket.client.Socket
+import org.json.JSONArray
+import org.json.JSONObject
+import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoDecoderFactory
+import org.webrtc.DefaultVideoEncoderFactory
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.VideoTrack
+import java.net.URI
+import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Phrozen 官方云实时画面（WebRTC）会话。
+ * 协议来自对 PhrozenGO 2.6.0 的静态分析，属于未公开接口：
+ *   1) POST /mobile/devices/{id}/start_webrtc 拿 ICE(TURN) 凭据，并通知打印机准备推流；
+ *   2) Socket.IO（wss://device.phrozen3d.com/webrtc，namespace /webrtc，auth.token）做信令：
+ *      join-room {roomId: "device-" + SN}，发 offer / 收 answer / 互发 ICE；
+ *   3) 视频轨直接渲染；控制数据通道 "control" 用来发截图请求，打印机回 base64 图片。
+ */
+class CloudLive(context: Context) {
+    interface Callback {
+        fun onStatus(text: String)
+        fun onVideoTrack(track: VideoTrack)
+        fun onScreenshot(bitmap: Bitmap?, error: String?)
+    }
+
+    private val appCtx = context.applicationContext
+    private val main = Handler(Looper.getMainLooper())
+    private val thread = HandlerThread("cloud-live").also { it.start() }
+    private val h = Handler(thread.looper)
+
+    @Volatile private var stopped = false
+    private var pc: PeerConnection? = null
+    private var socket: Socket? = null
+    private var dc: DataChannel? = null
+    private var videoTrack: VideoTrack? = null
+    private var cb: Callback? = null
+    private var token = ""
+    private var sn = ""
+    private var roomId = ""
+    private var dataOpen = false
+    private var answered = false
+    private var targetAttempt = 0
+    private var shotSeq = 0
+    private val shots = ConcurrentHashMap<String, Shot>()
+
+    init {
+        // WebRTC 工厂与 EGL 上下文在调用线程（主线程）先建好，后续会话线程直接复用
+        try {
+            ensureFactory()
+        } catch (t: Throwable) {
+            Log.e(TAG, "init webrtc failed", t)
+        }
+    }
+
+    private class Shot {
+        val chunks = HashMap<Int, String>()
+        var total = 1
+        var done = false
+    }
+
+    /** 在主线程调用一次即可：初始化 WebRTC 工厂与编解码器用的 EGL 上下文 */
+    @Synchronized
+    private fun ensureFactory(): PeerConnectionFactory {
+        if (factory == null) {
+            PeerConnectionFactory.initialize(
+                PeerConnectionFactory.InitializationOptions.builder(appCtx).createInitializationOptions()
+            )
+            val e = factoryEgl ?: EglBase.create().also { factoryEgl = it }
+            factory = PeerConnectionFactory.builder()
+                .setVideoEncoderFactory(DefaultVideoEncoderFactory(e.eglBaseContext, true, true))
+                .setVideoDecoderFactory(DefaultVideoDecoderFactory(e.eglBaseContext))
+                .createPeerConnectionFactory()
+        }
+        return factory!!
+    }
+
+    /** 开始连接：device 是官方 /mobile/devices 返回的那台设备（需要 id / sn / device.moduleID） */
+    fun start(token: String, device: JSONObject, cb: Callback) {
+        stopped = false
+        this.token = token
+        this.cb = cb
+        this.sn = str(device, "sn")
+        this.roomId = "device-" + sn
+        val dev = device.optJSONObject("device")
+        val cands = ArrayList<String>()
+        str(device, "id").takeIf { it.isNotEmpty() }?.let { cands.add(it) }
+        (if (dev != null) str(dev, "moduleID") else "").takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
+        sn.takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
+        h.post { doStart(cands) }
+    }
+
+    private fun doStart(cands: List<String>) {
+        if (stopped) return
+        try {
+            setStatus("正在请求官方云开流…")
+            var data: JSONObject? = null
+            var lastErr: String? = null
+            for (cid in cands) {
+                try {
+                    data = CloudApi.startWebRtc(token, cid)
+                    break
+                } catch (e: Exception) {
+                    lastErr = e.message ?: e.javaClass.simpleName
+                    Log.w(TAG, "start_webrtc($cid) failed: $lastErr")
+                }
+            }
+            if (data == null) {
+                setStatus("开流失败：" + (lastErr ?: "未知错误"))
+                return
+            }
+            val ice = iceServersOf(data)
+            if (stopped) return
+            setStatus("打印机准备推流中…")
+            setupPeer(ice)
+            h.postDelayed({ if (!stopped) connectSignal() }, 2500)
+        } catch (t: Throwable) {
+            Log.e(TAG, "start failed", t)
+            setStatus("实时画面启动失败：" + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    private fun iceServersOf(data: JSONObject): JSONArray {
+        val cfg = data.optJSONObject("config")
+        val arr = cfg?.optJSONArray("iceServers") ?: data.optJSONArray("iceServers")
+        return arr ?: JSONArray()
+    }
+
+    private fun connectSignal() {
+        if (stopped || socket != null) return
+        try {
+            val opts = IO.Options()
+            opts.transports = arrayOf("websocket")
+            opts.auth = HashMap<String, String>().also { it["token"] = token }
+            opts.reconnection = true
+            opts.timeout = 10000
+            val s = IO.socket(URI(SIGNAL_URL), opts)
+            socket = s
+            s.on(Socket.EVENT_CONNECT) {
+                if (stopped) return@on
+                setStatus("信令已连接，等待打印机…")
+                try {
+                    s.emit("join-room", JSONObject().put("roomId", roomId))
+                } catch (_: Throwable) {
+                }
+                h.postDelayed({ if (!stopped) sendOffer() }, 600)
+            }
+            s.on(Socket.EVENT_DISCONNECT) {
+                if (!stopped) setStatus("信令断开，正在重连…")
+            }
+            s.on(Socket.EVENT_CONNECT_ERROR) { args ->
+                if (!stopped) setStatus("信令连接失败：" + (args.firstOrNull()?.toString() ?: ""))
+            }
+            s.on("webrtc-answer") { args -> h.post { handleAnswer(args.firstOrNull()) } }
+            s.on("webrtc-ice-candidate") { args -> h.post { handleRemoteIce(args.firstOrNull()) } }
+            s.connect()
+        } catch (t: Throwable) {
+            Log.e(TAG, "signaling failed", t)
+            setStatus("信令启动失败：" + (t.message ?: t.javaClass.simpleName))
+        }
+    }
+
+    private fun setupPeerIfNeeded(iceServers: JSONArray) {
+        if (pc != null) return
+        val servers = ArrayList<PeerConnection.IceServer>()
+        for (i in 0 until iceServers.length()) {
+            val o = iceServers.optJSONObject(i) ?: continue
+            val urls = ArrayList<String>()
+            val uArr = o.optJSONArray("urls")
+            if (uArr != null) {
+                for (k in 0 until uArr.length()) uArr.optString(k, "").takeIf { it.isNotEmpty() }?.let { urls.add(it) }
+            } else {
+                str(o, "urls").takeIf { it.isNotEmpty() && !it.startsWith("[") }?.let { urls.add(it) }
+                str(o, "url").takeIf { it.isNotEmpty() }?.let { urls.add(it) }
+            }
+            if (urls.isEmpty()) continue
+            try {
+                val b = PeerConnection.IceServer.builder(urls)
+                str(o, "username").takeIf { it.isNotEmpty() }?.let { b.setUsername(it) }
+                str(o, "credential").takeIf { it.isNotEmpty() }?.let { b.setPassword(it) }
+                servers.add(b.createIceServer())
+            } catch (t: Throwable) {
+                Log.w(TAG, "bad ice server: " + o.toString(), t)
+            }
+        }
+        val cfg = PeerConnection.RTCConfiguration(servers)
+        cfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        cfg.iceCandidatePoolSize = 10
+        cfg.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+
+        val p: PeerConnection = ensureFactory().createPeerConnection(cfg, object : PeerConnection.Observer {
+            override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                when (state) {
+                    PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED ->
+                        setStatus("已连接打印机画面")
+                    PeerConnection.IceConnectionState.FAILED -> setStatus("视频连接失败，点「重连」再试")
+                    PeerConnection.IceConnectionState.DISCONNECTED -> if (!stopped) setStatus("视频连接中断，正在恢复…")
+                    else -> {}
+                }
+            }
+
+            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+            override fun onIceCandidate(candidate: IceCandidate?) {
+                if (candidate == null || stopped) return
+                val s = socket ?: return
+                if (!s.connected()) return
+                try {
+                    val c = JSONObject()
+                        .put("candidate", candidate.sdp)
+                        .put("sdpMid", candidate.sdpMid)
+                        .put("sdpMLineIndex", candidate.sdpMLineIndex)
+                    val payload = JSONObject()
+                        .put("roomId", roomId)
+                        .put("targetPeerId", currentTarget())
+                        .put("candidate", c)
+                    s.emit("webrtc-ice-candidate", payload)
+                } catch (_: Throwable) {
+                }
+            }
+
+            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+            override fun onAddStream(stream: MediaStream?) {}
+            override fun onRemoveStream(stream: MediaStream?) {}
+            override fun onDataChannel(channel: DataChannel?) {}
+            override fun onRenegotiationNeeded() {}
+
+            override fun onTrack(transceiver: RtpTransceiver?) {
+                val t = transceiver?.receiver?.track()
+                if (t is VideoTrack) {
+                    videoTrack = t
+                    main.post { if (!stopped) cb?.onVideoTrack(t) }
+                    setStatus("已收到打印机画面")
+                }
+            }
+        }) ?: throw IllegalStateException("createPeerConnection 返回空")
+        pc = p
+        try {
+            val init = RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+            p.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, init)
+        } catch (t: Throwable) {
+            Log.w(TAG, "addTransceiver", t)
+        }
+        val dc = p.createDataChannel("control", DataChannel.Init().also { it.ordered = true })
+        this.dc = dc
+        dc.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {
+                dataOpen = dc.state() == DataChannel.State.OPEN
+            }
+
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                if (buffer == null) return
+                val data: ByteBuffer = buffer.data
+                val bytes = ByteArray(data.remaining())
+                data.get(bytes)
+                val text = String(bytes, Charsets.UTF_8)
+                h.post { handleDcMessage(text) }
+            }
+        })
+        createOffer(p)
+    }
+
+    private fun setupPeer(iceServers: JSONArray) {
+        setupPeerIfNeeded(iceServers)
+    }
+
+    private fun createOffer(p: PeerConnection) {
+        val constraints = MediaConstraints()
+        constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
+        constraints.mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+        p.createOffer(object : SdpObserver {
+            override fun onCreateSuccess(desc: SessionDescription?) {
+                if (desc == null || stopped) return
+                p.setLocalDescription(object : SdpObserver {
+                    override fun onCreateSuccess(p0: SessionDescription?) {}
+                    override fun onSetSuccess() {
+                        h.post { if (!stopped && !answered) sendOffer() }
+                    }
+
+                    override fun onCreateFailure(p0: String?) {}
+                    override fun onSetFailure(p0: String?) {
+                        setStatus("本地 SDP 设置失败：" + p0)
+                    }
+                }, desc)
+            }
+
+            override fun onSetSuccess() {}
+            override fun onCreateFailure(p0: String?) {
+                setStatus("创建 offer 失败：" + p0)
+            }
+
+            override fun onSetFailure(p0: String?) {}
+        }, constraints)
+    }
+
+    private fun currentTarget(): String = if (targetAttempt == 0) sn else roomId
+
+    private fun sendOffer() {
+        if (stopped || answered) return
+        val p = pc ?: return
+        val s = socket ?: return
+        if (!s.connected()) return
+        val local = p.localDescription ?: return
+        try {
+            val offer = JSONObject().put("type", "offer").put("sdp", local.description)
+            val payload = JSONObject()
+                .put("roomId", roomId)
+                .put("targetPeerId", currentTarget())
+                .put("offer", offer)
+            s.emit("webrtc-offer", payload)
+        } catch (t: Throwable) {
+            Log.w(TAG, "emit offer", t)
+        }
+        h.removeCallbacks(retryOffer)
+        h.postDelayed(retryOffer, 7000)
+    }
+
+    private val retryOffer = Runnable {
+        if (stopped || answered) return@Runnable
+        if (targetAttempt == 0) {
+            targetAttempt = 1
+            setStatus("打印机还没回应，换一种地址重试…")
+        }
+        sendOffer()
+    }
+
+    private fun handleAnswer(arg: Any?) {
+        if (stopped) return
+        val obj = toJson(arg) ?: return
+        val ans = obj.optJSONObject("answer") ?: obj
+        val sdp = ans.optString("sdp", "")
+        if (sdp.isEmpty()) return
+        answered = true
+        h.removeCallbacks(retryOffer)
+        val p = pc ?: return
+        p.setRemoteDescription(object : SdpObserver {
+            override fun onCreateSuccess(p0: SessionDescription?) {}
+            override fun onSetSuccess() {
+                setStatus("已收到应答，等待视频…")
+            }
+
+            override fun onCreateFailure(p0: String?) {}
+            override fun onSetFailure(p0: String?) {
+                setStatus("应答处理失败：" + p0)
+            }
+        }, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+    }
+
+    private fun handleRemoteIce(arg: Any?) {
+        if (stopped) return
+        val obj = toJson(arg) ?: return
+        val cObj = obj.optJSONObject("candidate")
+        val sdp: String
+        val mid: String
+        val idx: Int
+        if (cObj != null) {
+            sdp = cObj.optString("candidate", "")
+            mid = cObj.optString("sdpMid", "")
+            idx = cObj.optInt("sdpMLineIndex", 0)
+        } else {
+            sdp = obj.optString("candidate", "")
+            mid = obj.optString("sdpMid", "")
+            idx = obj.optInt("sdpMLineIndex", 0)
+        }
+        if (sdp.isEmpty()) return
+        try {
+            pc?.addIceCandidate(IceCandidate(mid, idx, sdp))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun handleDcMessage(text: String) {
+        try {
+            val obj = JSONObject(text)
+            if (obj.optString("type", "") != "screenshot-response") return
+            val rid = obj.optString("requestId", "")
+            val shot = shots[rid] ?: return
+            if (shot.done) return
+            if (!obj.optBoolean("success", true)) {
+                shot.done = true
+                shots.remove(rid)
+                deliver(null, "打印机截图失败：" + obj.optString("error", "未知原因"))
+                return
+            }
+            val data = obj.optString("data", "")
+            val total = obj.optInt("totalChunks", 1).coerceAtLeast(1)
+            shot.total = total
+            if (total <= 1) {
+                shot.done = true
+                shots.remove(rid)
+                deliver(decodeShot(data), null)
+            } else {
+                shot.chunks[obj.optInt("chunkIndex", 0)] = data
+                if (shot.chunks.size >= total) {
+                    shot.done = true
+                    shots.remove(rid)
+                    val sb = StringBuilder()
+                    for (i in 0 until total) sb.append(shot.chunks[i] ?: "")
+                    deliver(decodeShot(sb.toString()), null)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "bad dc message", t)
+        }
+    }
+
+    private fun decodeShot(b64: String): Bitmap? {
+        var s = b64.trim()
+        val comma = s.indexOf(",")
+        if (s.startsWith("data:") && comma > 0) s = s.substring(comma + 1)
+        return try {
+            val bytes = Base64.decode(s, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 通过数据通道向打印机要一张截图（回调在主线程） */
+    fun requestScreenshot() {
+        h.post {
+            if (stopped) {
+                deliver(null, "连接已关闭")
+                return@post
+            }
+            val ch = dc
+            if (ch == null || !dataOpen) {
+                deliver(null, "实时画面还没连上，稍等几秒再点截图")
+                return@post
+            }
+            val rid = "screenshot-" + System.currentTimeMillis() + "-" + (++shotSeq)
+            val shot = Shot()
+            shots[rid] = shot
+            try {
+                val req = JSONObject()
+                    .put("type", "screenshot-request")
+                    .put("requestId", rid)
+                    .put("timestamp", System.currentTimeMillis() / 1000.0)
+                val bytes = req.toString().toByteArray(Charsets.UTF_8)
+                val ok = ch.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+                if (!ok) {
+                    shots.remove(rid)
+                    deliver(null, "截图请求发送失败")
+                    return@post
+                }
+            } catch (t: Throwable) {
+                shots.remove(rid)
+                deliver(null, "截图请求发送失败：" + (t.message ?: "错误"))
+                return@post
+            }
+            h.postDelayed({
+                val s = shots.remove(rid)
+                if (s != null && !s.done) {
+                    s.done = true
+                    deliver(null, "截图超时（15 秒），打印机没有回应")
+                }
+            }, 15000)
+        }
+    }
+
+    private fun deliver(bmp: Bitmap?, err: String?) {
+        main.post { cb?.onScreenshot(bmp, err) }
+    }
+
+    private fun setStatus(s: String) {
+        main.post { if (!stopped) cb?.onStatus(s) }
+    }
+
+    fun stop() {
+        stopped = true
+        cb = null
+        try {
+            socket?.let { s ->
+                try {
+                    s.off()
+                    s.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        socket = null
+        try {
+            h.removeCallbacksAndMessages(null)
+            h.post { cleanup() }
+            thread.quitSafely()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cleanup() {
+        try {
+            dc?.unregisterObserver()
+            dc?.close()
+            dc?.dispose()
+        } catch (_: Throwable) {
+        }
+        dc = null
+        try {
+            pc?.dispose()
+        } catch (_: Throwable) {
+        }
+        pc = null
+        videoTrack = null
+        dataOpen = false
+        for (s in shots.values) s.done = true
+        shots.clear()
+    }
+
+    private fun toJson(arg: Any?): JSONObject? = when (arg) {
+        null -> null
+        is JSONObject -> arg
+        is String -> try {
+            JSONObject(arg)
+        } catch (_: Throwable) {
+            null
+        }
+
+        else -> null
+    }
+
+    private fun str(o: JSONObject, key: String): String {
+        val v = o.opt(key)
+        if (v == null || v == JSONObject.NULL) return ""
+        return v.toString()
+    }
+
+    companion object {
+        private const val TAG = "CloudLive"
+        private const val SIGNAL_URL = "wss://device.phrozen3d.com/webrtc"
+
+        @Volatile private var factory: PeerConnectionFactory? = null
+        @Volatile private var factoryEgl: EglBase? = null
+    }
+}

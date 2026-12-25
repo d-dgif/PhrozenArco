@@ -46,6 +46,18 @@ object CloudApi {
     fun control(token: String, deviceId: String, action: String): JSONObject =
         call("POST", "/mobile/devices/" + deviceId + "/" + action, token, null)
 
+    /**
+     * 让官方云为这台设备开启 WebRTC 推流（实时画面 / 截图都走这条连接）。
+     * 返回 data，里面 config.iceServers 是 TURN/STUN 凭据；data.status != 0 表示机器拒绝开流。
+     */
+    fun startWebRtc(token: String, deviceId: String): JSONObject {
+        val obj = call("POST", "/mobile/devices/" + deviceId + "/start_webrtc", token, JSONObject())
+        val data = obj.optJSONObject("data") ?: JSONObject()
+        val st = data.optInt("status", 0)
+        if (st != 0) throw ApiException(200, 500 + st, "官方云没让这台打印机开实时画面（status=$st），可能机器不支持或当前不在线")
+        return data
+    }
+
     private fun call(method: String, path: String, token: String?, body: JSONObject?): JSONObject {
         var code = -1
         val text: String

@@ -4,7 +4,7 @@
 
 仓库地址：**https://github.com/d-dgif/PhrozenArco**（App 内「设置」页最底部也有入口）
 
-当前版本：**1.3.8（versionCode 69）**，包名 `com.arco.handy`，签名沿用原 ARCO3D 的 `arco.keystore`，可直接覆盖升级、配置不丢。
+当前版本：**1.3.9（versionCode 70）**，包名 `com.arco.handy`，签名沿用原 ARCO3D 的 `arco.keystore`，可直接覆盖升级、配置不丢。
 
 ---
 
@@ -66,6 +66,7 @@ $HOME/tools/gradle-8.7/bin/gradle :app:assembleRelease --no-daemon --console=pla
 - 设备：打印机增删、Moonraker/Klipper 状态、摄像头画面、G-code 上传与预览
 - 控制：温度、轴移动、挤出、宏
 - 调平：床网可视化、Z 补偿
+- 设备页：顶部「切换」下面的「官方服务器」开关（按机器分别保存），把同名的官方云设备接进设备页（状态 / 进度 / 官方实时画面 / 截图 / 暂停继续停止）
 - 设置：Phrozen 官方云（试验，登录 + 扫码绑定 + 云端暂停/继续/停止）、主题、通知、后台保活
 
 **切片（内嵌第 5 个页签，位于「调平」右侧，不跳新页面）**
