@@ -11,8 +11,8 @@ android {
         applicationId = "com.arco.handy"
         minSdk = 26
         targetSdk = 34
-        versionCode = 74
-        versionName = "1.3.13"
+        versionCode = 75
+        versionName = "1.3.14"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 

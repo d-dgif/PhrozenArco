@@ -133,9 +133,10 @@ class CloudLive(context: Context) {
         this.roomId = "device-" + sn
         val dev = device.optJSONObject("device")
         val cands = ArrayList<String>()
-        // 官方 App 的 start_webrtc 用的设备标识是 device.moduleID（不是列表的 id），所以优先用它
-        (if (dev != null) str(dev, "moduleID") else "").takeIf { it.isNotEmpty() }?.let { cands.add(it) }
-        str(device, "id").takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
+        // 实测（1.3.13 原始返回 + 账号实测）：start_webrtc 路径必须用设备列表里的 id（如 66284）；
+        // moduleID(12) / sn 会被服务端以非 JSON 的 "6" 拒绝。id 优先，其余仅作兜底。
+        str(device, "id").takeIf { it.isNotEmpty() }?.let { cands.add(it) }
+        (if (dev != null) str(dev, "moduleID") else "").takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
         sn.takeIf { it.isNotEmpty() && !cands.contains(it) }?.let { cands.add(it) }
         startCands = cands
         caps = "webrtc=" + flag(dev, "withWebRTC") + " live=" + flag(dev, "withLive") + " shot=" + flag(dev, "withScreenshot")
@@ -159,17 +160,14 @@ class CloudLive(context: Context) {
                 val tag = cid.takeLast(6)
                 try {
                     val r = CloudApi.startWebRtcRaw(token, cid)
-                    val root = r.json
-                    val data = root?.optJSONObject("data")
-                    val st = data?.optInt("status", 0) ?: -1
-                    val shortCid = tag
-                    val preview = r.text.replace("\n", " ").take(110)
-                    attempts.add(shortCid + "→" + r.httpCode + ":" + preview)
-                    Log.i(TAG, "start_webrtc($cid) http=" + r.httpCode + " body=" + r.text.take(400))
+                    val preview = r.text.replace("\n", " ").take(70)
+                    attempts.add(tag + "→" + r.httpCode + ":" + preview)
+                    Log.i(TAG, "start_webrtc($cid) http=" + r.httpCode + " body=" + r.text.take(500))
                     if (r.httpCode !in 200..299) {
                         lastErr = "HTTP " + r.httpCode
                         continue
                     }
+                    val root = r.json
                     if (root == null) {
                         lastErr = "返回不是 JSON"
                         continue
@@ -179,28 +177,30 @@ class CloudLive(context: Context) {
                         lastErr = statusOf(rootSt)
                         continue
                     }
+                    // 真实返回形如 {"status":0,"config":{"iceServers":[...]}}；也兼容包一层 data 的情况
+                    val data = root.optJSONObject("data") ?: root
+                    val st = data.optInt("status", 0)
                     if (st != 0) {
                         lastErr = "开流被拒 status=$st"
                         continue
                     }
-                    if (data == null || data.length() == 0) {
-                        lastErr = "data 为空"
-                        continue
-                    }
+                    val cfg = data.optJSONObject("config")
+                    val before = ice.length()
+                    extractIce(data, ice, seen)
+                    val got = ice.length() > before
                     startOkId = cid
                     respInfo = "data[" + data.keys().asSequence().joinToString(",") + "]"
-                    val cfg = data.optJSONObject("config")
                     if (cfg != null) respInfo += " cfg[" + cfg.keys().asSequence().joinToString(",") + "]"
-                    extractIce(data, ice, seen)
-                    if (ice.length() > 0) break
+                    if (got) break
+                    lastErr = "返回里没有 iceServers"
                 } catch (e: Exception) {
                     val em = e.message ?: e.javaClass.simpleName
                     lastErr = em
                     attempts.add(tag + "→异常:" + em.take(40))
-                    Log.w(TAG, "start_webrtc($cid) failed: $lastErr")
+                    Log.w(TAG, "start_webrtc($cid) failed: $em")
                 }
             }
-            if (startOkId.isEmpty()) {
+            if (startOkId.isEmpty() || ice.length() == 0) {
                 setStatus("开流失败：" + (lastErr ?: "未知错误") + "\n" + attempts.joinToString("\n"))
                 return
             }
@@ -208,7 +208,7 @@ class CloudLive(context: Context) {
             if (stopped) return
             waitStart = SystemClock.elapsedRealtime()
             sessionActive = true
-            setStatus("已通知官方云开流（" + (if (iceCount > 0) "拿到中继" else "无中继") + "），打印机准备中（约 20–40 秒）…")
+            setStatus("已通知官方云开流（中继 " + iceCount + " 个），打印机准备中（约 20–40 秒）…")
             setupPeer(ice)
             h.postDelayed({ if (!stopped) connectSignal() }, 1200)
         } catch (t: Throwable) {
@@ -394,8 +394,8 @@ class CloudLive(context: Context) {
                         .put("sdpMLineIndex", candidate.sdpMLineIndex)
                     val payload = JSONObject()
                         .put("roomId", roomId)
-                        .put("targetPeerId", currentTarget())
                         .put("candidate", c)
+                    if (currentTarget().isNotEmpty()) payload.put("targetPeerId", currentTarget())
                     val s = socket
                     if (s == null || !s.connected()) {
                         // 信令还没连上：先把候选缓存起来，连上后补发，避免本地候选全丢
@@ -545,11 +545,6 @@ class CloudLive(context: Context) {
             refreshWaiting("等了 " + sec + " 秒打印机还没推流，点「重连」再试，或确认打印机已开机并开启远程控制")
             return@Runnable
         }
-        if (!retriggered && sec >= 15) {
-            retriggered = true
-            retriggerAtSec = sec
-            retriggerStart()
-        }
         sendOffer()
     }
 
@@ -608,12 +603,9 @@ class CloudLive(context: Context) {
 
     private fun refreshWaiting(head: String) {
         val sb = StringBuilder(head)
-        sb.append("\n开流id:").append(if (startOkId.isEmpty()) "无" else startOkId.takeLast(8))
+        sb.append("\n开流id:").append(if (startOkId.isEmpty()) "无" else startOkId.takeLast(6))
             .append(" 中继:").append(if (iceFallback) "0+stun" else iceCount.toString())
-            .append(" 能力:").append(caps)
-        if (respInfo.isNotEmpty()) sb.append(" 返回:").append(respInfo)
-        if (devKeys.isNotEmpty()) sb.append("\n设备键:").append(devKeys)
-        if (attempts.isNotEmpty()) sb.append("\n开流原始返回:").append(attempts.joinToString(" | "))
+        if (attempts.isNotEmpty()) sb.append(" 原始:").append(attempts.joinToString(" | ").take(110))
         sb.append("\n信令:").append(sigState)
         if (myPeerId.isNotEmpty()) sb.append(" 我:").append(myPeerId)
         sb.append("\n房间:").append(roomId).append(" join:")

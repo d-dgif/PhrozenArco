@@ -1,9 +1,17 @@
 # 更新日志
 
 > ARCO 3D（`com.arco.handy`）· 普罗森 Arco 手机远程控制 + 本地切片
-> 当前版本 1.3.13（versionCode 74）· 1.3.1 之前的改动已并入 1.3.1 条目
+> 当前版本 1.3.14（versionCode 75）· 1.3.1 之前的改动已并入 1.3.1 条目
 
-## 1.3.13（当前版本）
+## 1.3.14（当前版本）
+
+### 修开流请求：返回是 `{status, config}` 挂在根上，且设备标识要用列表 id（不是 moduleID）
+
+- 用 1.3.13 的原始返回 + 官方账号实测确认：`start_webrtc` 路径只能用设备列表的 `id`（这台是 66284），返回 HTTP 201 且 body 是 `{"status":0,"config":{"iceServers":[...STUN+TURN...]}}`；用 `moduleID`(12) 或 SN 调会被回一个非 JSON 的 `6`。之前把 `moduleID` 排第一 + 只读 `data.config.iceServers`，所以既拿不到中继、也常常没真正叫醒打印机。
+- 现在按根上的 `status` + `config.iceServers` 解析，`id` 优先；拿到真正的 ICE（含 coturn TURN）后只调一次开流，不再自动重复开流；本地候选在信令连上后补发（之前会丢），广播模式不再带空 `targetPeerId`。
+- 在屏诊断精简为：开流id / 中继数 / 原始返回、信令、我方 peerId、房间、offer 次数与目标、事件统计、`joined` 原文（含 peers）。
+
+## 1.3.13
 
 ### 官方云开流：按原始响应判断成功，并把原始返回显示出来
 
