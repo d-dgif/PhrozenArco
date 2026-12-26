@@ -70,6 +70,7 @@ class CloudLive(context: Context) {
     @Volatile private var lanCall: okhttp3.Call? = null
     @Volatile private var lanThread: Thread? = null
     private var ws: WebSocket? = null
+    @Volatile private var wsReady = false
     private var http: OkHttpClient? = null
     private var tutkThread: Thread? = null
     private var abort: NebulaAbort? = null
@@ -114,7 +115,9 @@ class CloudLive(context: Context) {
         if (stopped) return
         attempt = 0
         lanTried = 0
-        beginCloudAttempt()
+        setPhase("连接官方云通知通道")
+        setStatus("正在连接官方云通知通道…")
+        connectMobileSocket()
     }
 
     /** 开始一次官方云开流：先 /stoplive 清掉残留会话 → 再 /live，等 live 事件 → TUTK */
@@ -133,7 +136,15 @@ class CloudLive(context: Context) {
         Thread({
             try { if (tk.isNotEmpty() && did.isNotEmpty()) CloudApi.stopLiveRaw(tk, did) } catch (_: Throwable) {}
             try { Thread.sleep(1000) } catch (_: InterruptedException) {}
-            h.post { if (!stopped) requestLive() }
+            h.post {
+                if (stopped) return@post
+                if (wsReady) {
+                    requestLive()
+                } else {
+                    setStatus("通知通道还没连上，正在重连…")
+                    connectMobileSocket()
+                }
+            }
         }, "cloud-stoplive").start()
     }
 
@@ -387,6 +398,7 @@ class CloudLive(context: Context) {
                     h.post {
                         if (!stopped && ws === webSocket) {
                             diagLine("ws closed $code")
+                            wsReady = false
                             liveRequested = false
                             setStatus("通知通道已断开（$code），正在重连…")
                             ws = null
@@ -400,6 +412,7 @@ class CloudLive(context: Context) {
                     h.post {
                         if (!stopped && ws === webSocket) {
                             diagLine("ws fail")
+                            wsReady = false
                             liveRequested = false
                             ws = null
                             h.postDelayed({ if (!stopped) connectMobileSocket() }, 2500)
@@ -432,8 +445,13 @@ class CloudLive(context: Context) {
             text.startsWith("40/mobile") -> {
                 Log.i(TAG, "mobile namespace connected")
                 diagLine("ns connected")
-                setPhase("通知通道已连接，请求开流")
-                requestLive()
+                wsReady = true
+                if (attempt == 0) {
+                    beginCloudAttempt()
+                } else if (!tutkStarted) {
+                    setPhase("通知通道已重连，请求开流")
+                    requestLive()
+                }
             }
 
             text.startsWith("44/mobile") || text.startsWith("41/mobile") -> {
