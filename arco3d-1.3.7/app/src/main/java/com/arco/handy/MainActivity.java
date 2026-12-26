@@ -172,6 +172,8 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         cloudInfoTxt = null;
         cloudCamStatus = null;
         cloudHintTxt = null;
+        cloudCtrlStatusTxt = null;
+        cloudLightBtn = null;
         if (cloudCamView != null) {
             try { cloudCamView.release(); } catch (Throwable ignore) { }
             cloudCamView = null;
@@ -408,9 +410,13 @@ public class MainActivity extends androidx.activity.ComponentActivity {
 
     void startCloudPolling() {
         stopCloudPolling();
-        if (tab != TAB_DEVICE || !cloudOn()) return;
+        if (!cloudOn()) return;
+        boolean deviceTab = (tab == TAB_DEVICE);
+        boolean ctrlTab = (tab == TAB_CONTROL && cloudCtrlStatusTxt != null);
+        if (!deviceTab && !ctrlTab) return;
         final String tk = cloudToken();
         if (tk.length() == 0) {
+            if (ctrlTab) { cloudCtrlStatusTxt.setText("还没登录官方云账号：去「设备」页点「打开官方云（登录 / 绑定）」登录并绑定这台打印机。"); return; }
             setCloudHint("还没登录官方云账号。点下面的「打开官方云」登录，并把这台「"
                     + (cur() == null ? "" : cur().optString("name", "Arco")) + "」对应的打印机绑定好。");
             if (cloudCamStatus != null) { cloudCamStatus.setText("未登录官方云"); cloudCamStatus.setVisibility(View.VISIBLE); }
@@ -437,9 +443,15 @@ public class MainActivity extends androidx.activity.ComponentActivity {
             final JSONObject fdev = dev;
             ui.post(new Runnable() {
                 public void run() {
-                    if (tab != TAB_DEVICE || !cloudOn() || cur() != p) return;
+                    if (!cloudOn() || cur() != p) return;
+                    boolean ctrl = (tab == TAB_CONTROL && cloudCtrlStatusTxt != null);
+                    if (tab != TAB_DEVICE && !ctrl) return;
                     if (fdev == null) {
                         cloudDevObj = null;
+                        if (ctrl) {
+                            cloudCtrlStatusTxt.setText("官方云里没找到这台打印机：先到「设备」页确认已登录并选择对应的官方云设备。");
+                            return;
+                        }
                         cloudResetUi("没找到对应的官方云设备");
                         setCloudHint("官方云里没有找到和这台「" + p.optString("name", "Arco")
                                 + "」同名的打印机。\n请把官方 App 里这台机器的名字改成一样（arco1 ↔ arco1），再点「选择对应的官方云设备」手动指定。");
@@ -447,7 +459,8 @@ public class MainActivity extends androidx.activity.ComponentActivity {
                     }
                     cloudDevObj = fdev;
                     cloudSaveBinding(p, fdev);
-                    applyCloud(fdev);
+                    if (ctrl) refreshCloudCtrlStatus(fdev);
+                    else applyCloud(fdev);
                 }
             });
         } catch (final Exception e) {
@@ -458,7 +471,14 @@ public class MainActivity extends androidx.activity.ComponentActivity {
                     || (((CloudApi.ApiException) e).getHttpCode() == 403));
             ui.post(new Runnable() {
                 public void run() {
-                    if (tab != TAB_DEVICE || !cloudOn()) return;
+                    if (!cloudOn()) return;
+                    boolean ctrl = (tab == TAB_CONTROL && cloudCtrlStatusTxt != null);
+                    if (tab != TAB_DEVICE && !ctrl) return;
+                    if (ctrl) {
+                        cloudCtrlStatusTxt.setText(expired ? "官方云登录已过期：去「设备」页点「打开官方云」重新登录。"
+                                : ("官方云刷新失败：" + em + "\n（每 3 秒自动重试）"));
+                        return;
+                    }
                     if (expired) {
                         cloudResetUi("官方云登录已过期");
                         setCloudHint("官方云登录已过期：点「打开官方云」重新登录。");
@@ -600,8 +620,8 @@ public class MainActivity extends androidx.activity.ComponentActivity {
 
         cloudInfoTxt.setText("官方服务器 · " + optS(d, "name") + " · SN " + optS(d, "sn")
                 + " · 每 3 秒刷新 " + new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date()));
-        setCloudHint("已通过官方服务器连接。这一页只有：状态进度、官方摄像头实时画面 / 截图、暂停 / 继续 / 停止。"
-                + "点动、温度、Z 偏移、灯光等请关掉「官方服务器」回到本地连接。");
+        setCloudHint("已通过官方服务器连接。这一页：状态进度、官方摄像头实时画面 / 截图、暂停 / 继续 / 停止。"
+                + "点动、回原点、温度、风扇、灯光、速度请到「控制」页（也已走官方服务器通道）；挤出进退料、校准、Z 偏移等仍请关掉「官方服务器」回到本地连接。");
         startCloudLive();
     }
 
@@ -759,6 +779,11 @@ public class MainActivity extends androidx.activity.ComponentActivity {
     TutkCamView cloudCamView;
     JSONObject cloudDevObj;
     TextView cloudInfoTxt, cloudCamStatus, cloudHintTxt;
+    // 控制页（官方服务器通道）
+    TextView cloudCtrlStatusTxt;
+    Button cloudLightBtn;
+    boolean cloudLightOn = false;
+    final java.util.concurrent.atomic.AtomicInteger cloudSeq = new java.util.concurrent.atomic.AtomicInteger(1);
 
     @Override
     protected void onCreate(Bundle b) {
@@ -1833,8 +1858,377 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         gap(4);
     }
 
+// ---------- 控制页：官方服务器通道（Phrozen 官方云 REST 指令） ----------
+    // 已实测可用的官方云接口（都是 POST /mobile/devices/{id}/xxx，body 里带自增的 sequence）：
+    //   control/toolhead/move   {axis:"x|y|z", offset:mm, speed:mm/s}
+    //   control/toolhead/home   {axisArray:["x","y","z"]}
+    //   control/toolhead/stop   {}
+    //   control/extruder/temperature {temperature}
+    //   control/heater_bed/temperature {temperature}
+    //   control/part_fan/speed  {speed:0-100}
+    //   control/case_light      {enable:true|false}
+    //   control/speed           {speed:50-120}
+    void cloudControlPage() {
+        JSONObject p = cur();
+        LinearLayout hd = new LinearLayout(this);
+        hd.setOrientation(LinearLayout.HORIZONTAL);
+        hd.setGravity(Gravity.CENTER_VERTICAL);
+        hd.addView(tv("运动控制 · 官方服务器通道", 18, TXT, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView sw = tv("切换设备", 12, SUB, false);
+        sw.setPadding(dp(10), dp(6), 0, dp(6));
+        sw.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (printers.size() < 2) { toast("只添加了一台"); return; }
+                idx = (idx + 1) % printers.size();
+                savePrefs();
+                setTab(TAB_CONTROL);
+            }
+        });
+        hd.addView(sw);
+        content.addView(hd);
+        content.addView(tv(p == null ? "Arco" : p.optString("name", "Arco"), 12, SUB, false));
+        gap(12);
+
+        // 实时状态
+        LinearLayout cS = card();
+        cS.addView(tv("实时状态 · 官方云每 3 秒刷新", 12, SUB, false));
+        gap(6);
+        cloudCtrlStatusTxt = tv("正在通过官方服务器读取这台打印机的状态…", 13, TXT, true);
+        cloudCtrlStatusTxt.setLineSpacing(0, 1.25f);
+        cS.addView(cloudCtrlStatusTxt);
+        addCard(cS);
+
+        // 步进
+        LinearLayout cStep = card();
+        cStep.addView(tv("步进距离", 12, SUB, false));
+        gap(8);
+        LinearLayout steps = new LinearLayout(this);
+        steps.setOrientation(LinearLayout.HORIZONTAL);
+        final int[] vals = {1, 10, 50, 100};
+        for (int i = 0; i < 4; i++) {
+            final int val = vals[i];
+            TextView t = tv(val + "mm", 13, val == stepMm ? ACCENT : SUB, true);
+            t.setGravity(Gravity.CENTER);
+            t.setPadding(0, dp(10), 0, dp(10));
+            t.setBackground(val == stepMm ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+            stepChips[i] = t;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1f);
+            lp.rightMargin = dp(6);
+            t.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    stepMm = val;
+                    for (int k = 0; k < 4; k++) {
+                        boolean on = (vals[k] == val);
+                        stepChips[k].setTextColor(on ? ACCENT : SUB);
+                        stepChips[k].setBackground(on ? bgd(0x22E8466F, 0x80E8466F) : bgdc(CARD2, 10, LINEC));
+                    }
+                }
+            });
+            steps.addView(t, lp);
+        }
+        cStep.addView(steps);
+        addCard(cStep);
+
+        // 点动 + 回原点 + 停止运动
+        LinearLayout cJog = card();
+        cJog.addView(tv("点动", 12, SUB, false));
+        gap(10);
+        LinearLayout rowZ1 = new LinearLayout(this);
+        rowZ1.setOrientation(LinearLayout.HORIZONTAL);
+        rowZ1.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ1.addView(cloudJogBtn("Z+"), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ1.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowZ1);
+
+        LinearLayout rowXY = new LinearLayout(this);
+        rowXY.setOrientation(LinearLayout.HORIZONTAL);
+        rowXY.addView(cloudJogBtn("X-"), new LinearLayout.LayoutParams(0, -2, 1f));
+        Button home = btn("回原点", TXT, CARD2, LINEC);
+        home.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(0, -2, 1f);
+        hp.leftMargin = dp(6);
+        hp.rightMargin = dp(6);
+        home.setLayoutParams(hp);
+        home.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("回原点")
+                        .setMessage("通过官方云执行整机回原点（全部轴归位）。")
+                        .setPositiveButton("执行", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) {
+                                try {
+                                    JSONArray arr = new JSONArray();
+                                    arr.put("x"); arr.put("y"); arr.put("z");
+                                    JSONObject body = new JSONObject();
+                                    body.put("axisArray", arr);
+                                    cloudCmd("control/toolhead/home", body, "回原点");
+                                } catch (Exception e) { toast("回原点失败：" + e.getMessage()); }
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            }
+        });
+        rowXY.addView(home);
+        rowXY.addView(cloudJogBtn("X+"), new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowXY);
+
+        LinearLayout rowZ2 = new LinearLayout(this);
+        rowZ2.setOrientation(LinearLayout.HORIZONTAL);
+        rowZ2.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ2.addView(cloudJogBtn("Z-"), new LinearLayout.LayoutParams(0, -2, 1f));
+        rowZ2.addView(new View(this), new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowZ2);
+
+        LinearLayout rowY = new LinearLayout(this);
+        rowY.setOrientation(LinearLayout.HORIZONTAL);
+        Button y1 = cloudJogBtn("Y-");
+        Button y2 = cloudJogBtn("Y+");
+        LinearLayout.LayoutParams yp1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        yp1.rightMargin = dp(6);
+        rowY.addView(y1, yp1);
+        rowY.addView(y2, new LinearLayout.LayoutParams(0, -2, 1f));
+        cJog.addView(rowY);
+
+        gap(8);
+        Button stopMove = btn("停止运动", WARN, 0x24FFAB00, 0x55CC8A00);
+        stopMove.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { cloudCmd("control/toolhead/stop", new JSONObject(), "停止运动"); }
+        });
+        cJog.addView(stopMove);
+        cJog.addView(tv("移动前需先回原点；打印过程中请勿点动。", 11, SUB, false));
+        addCard(cJog);
+
+        // 温度设定
+        LinearLayout cT = card();
+        cT.addView(tv("设定温度", 12, SUB, false));
+        gap(8);
+        LinearLayout trow1 = new LinearLayout(this);
+        trow1.setOrientation(LinearLayout.HORIZONTAL);
+        trow1.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText eNoz = input();
+        eNoz.setHint("喷嘴温度");
+        eNoz.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams ep1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        ep1.rightMargin = dp(8);
+        ep1.topMargin = 0;
+        trow1.addView(eNoz, ep1);
+        Button bn = btn("设定", 0xFFFFFFFF, ACCENT, ACCENT);
+        bn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        bn.setLayoutParams(new LinearLayout.LayoutParams(dp(84), -2));
+        bn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String s = eNoz.getText().toString().trim();
+                if (s.length() == 0) { toast("先填温度"); return; }
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("temperature", Integer.parseInt(s));
+                    cloudCmd("control/extruder/temperature", body, "喷嘴目标 " + s + "°");
+                } catch (Exception e) { toast("温度格式不对"); }
+            }
+        });
+        trow1.addView(bn);
+        cT.addView(trow1);
+
+        gap(8);
+        LinearLayout trow2 = new LinearLayout(this);
+        trow2.setOrientation(LinearLayout.HORIZONTAL);
+        trow2.setGravity(Gravity.CENTER_VERTICAL);
+        final EditText eBed = input();
+        eBed.setHint("热床温度");
+        eBed.setInputType(InputType.TYPE_CLASS_NUMBER);
+        LinearLayout.LayoutParams ep2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        ep2.rightMargin = dp(8);
+        ep2.topMargin = 0;
+        trow2.addView(eBed, ep2);
+        Button bb = btn("设定", 0xFFFFFFFF, ACCENT, ACCENT);
+        bb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        bb.setLayoutParams(new LinearLayout.LayoutParams(dp(84), -2));
+        bb.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String s = eBed.getText().toString().trim();
+                if (s.length() == 0) { toast("先填温度"); return; }
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("temperature", Integer.parseInt(s));
+                    cloudCmd("control/heater_bed/temperature", body, "热床目标 " + s + "°");
+                } catch (Exception e) { toast("温度格式不对"); }
+            }
+        });
+        trow2.addView(bb);
+        cT.addView(trow2);
+        cT.addView(tv("填 0 表示关闭加热。官方云通道不支持「冲刷 / 进退料」，需要时请回到本地连接。", 11, SUB, false));
+        addCard(cT);
+
+        // 风扇 + 灯光
+        LinearLayout cF = card();
+        cF.addView(tv("风扇 / 灯光", 12, SUB, false));
+        gap(8);
+        LinearLayout frow = new LinearLayout(this);
+        frow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] fanVals = {0, 50, 100};
+        String[] fanNames = {"关", "50%", "100%"};
+        for (int i = 0; i < 3; i++) {
+            final int fv = fanVals[i];
+            Button fb = btn(fanNames[i], TXT, CARD2, LINEC);
+            fb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i < 2) fp.rightMargin = dp(6);
+            fb.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    try {
+                        JSONObject body = new JSONObject();
+                        body.put("speed", fv);
+                        cloudCmd("control/part_fan/speed", body, "风扇 " + (fv == 0 ? "关闭" : fv + "%"));
+                    } catch (Exception ignore) { }
+                }
+            });
+            frow.addView(fb, fp);
+        }
+        cF.addView(frow);
+        gap(8);
+        cloudLightBtn = btn(cloudLightOn ? "关灯" : "开灯", TXT, CARD2, LINEC);
+        cloudLightBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        cloudLightBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                final boolean target = !cloudLightOn;
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("enable", target);
+                    cloudCmd("control/case_light", body, target ? "开灯" : "关灯");
+                    cloudLightOn = target;
+                    cloudLightBtn.setText(target ? "关灯" : "开灯");
+                } catch (Exception ignore) { }
+            }
+        });
+        cF.addView(cloudLightBtn);
+        addCard(cF);
+
+        // 速度倍率
+        LinearLayout cSp = card();
+        cSp.addView(tv("速度", 12, SUB, false));
+        gap(8);
+        LinearLayout sprow = new LinearLayout(this);
+        sprow.setOrientation(LinearLayout.HORIZONTAL);
+        int[] spVals = {50, 80, 100, 120};
+        for (int i = 0; i < 4; i++) {
+            final int sv = spVals[i];
+            Button sb = btn(sv + "%", TXT, CARD2, LINEC);
+            sb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            LinearLayout.LayoutParams spl = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i < 3) spl.rightMargin = dp(6);
+            sb.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    try {
+                        JSONObject body = new JSONObject();
+                        body.put("speed", sv);
+                        cloudCmd("control/speed", body, "速度 " + sv + "%");
+                    } catch (Exception ignore) { }
+                }
+            });
+            sprow.addView(sb, spl);
+        }
+        cSp.addView(sprow);
+        addCard(cSp);
+
+        // 说明
+        LinearLayout cN = card();
+        cN.addView(tv("这一页的控制指令都经 Phrozen 官方服务器转发给打印机（官方 App 同款接口）：点动、回原点、停止运动、喷嘴 / 热床温度、风扇、灯光、速度。", 11, SUB, false));
+        gap(4);
+        cN.addView(tv("挤出进退料、校准、Z 偏移、解锁电机等官方云没有对应接口，仍请关掉「官方服务器」回到本地连接。", 11, SUB, false));
+        addCard(cN);
+
+        if (cloudDevObj != null) refreshCloudCtrlStatus(cloudDevObj);
+        startCloudPolling();
+    }
+
+    Button cloudJogBtn(String label) {
+        final String lab = label;
+        Button b = btn(label, TXT, CARD2, LINEC);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                String axis = lab.substring(0, 1).toLowerCase(Locale.US);
+                int dir = lab.charAt(1) == '+' ? 1 : -1;
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("axis", axis);
+                    body.put("offset", stepMm * dir);
+                    body.put("speed", "z".equals(axis) ? 5 : 10);
+                    cloudCmd("control/toolhead/move", body, "点动 " + lab + " " + stepMm + "mm");
+                } catch (Exception ignore) { }
+            }
+        });
+        return b;
+    }
+
+    void cloudCmd(final String ep, final JSONObject body, final String label) {
+        final JSONObject d = cloudDevObj;
+        final String tk = cloudToken();
+        if (d == null || tk.length() == 0) { toast("还没连上官方云设备，稍等几秒或到「设备」页重连"); return; }
+        final String id = optS(d, "id");
+        if (id.length() == 0) { toast("官方云设备缺少 id，无法操作"); return; }
+        toast("正在发送「" + label + "」…");
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    JSONObject b = new JSONObject();
+                    if (body != null) {
+                        java.util.Iterator<String> it = body.keys();
+                        while (it.hasNext()) { String k = it.next(); b.put(k, body.get(k)); }
+                    }
+                    b.put("sequence", cloudSeq.getAndIncrement());
+                    CloudApi.INSTANCE.cloudCmd(tk, id, ep, b);
+                    ui.post(new Runnable() { public void run() { toast(label + " · 指令已发送"); } });
+                    Thread.sleep(500);
+                    cloudPollOnce();
+                } catch (final Exception e) {
+                    final String em = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    ui.post(new Runnable() { public void run() { toast(label + "失败：" + em); } });
+                }
+            }
+        }, "cloud-cmd").start();
+    }
+
+    void refreshCloudCtrlStatus(JSONObject d) {
+        if (cloudCtrlStatusTxt == null) return;
+        String st = cloudStateLabel(optS(d, "state").toLowerCase(Locale.US));
+        JSONObject f = d.optJSONObject("fdmStatus");
+        if (f == null) {
+            cloudCtrlStatusTxt.setText("状态：" + st + "\n（官方云还没返回这台打印机的实时状态，稍等几秒）");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("状态：").append(st);
+        JSONObject ex = f.optJSONObject("extruder");
+        JSONObject bed = f.optJSONObject("heater_bed");
+        if (ex != null) sb.append("\n喷嘴 ").append(Math.round(ex.optDouble("temperature", 0))).append("° / 目标 ").append(Math.round(ex.optDouble("target", 0))).append("°");
+        if (bed != null) sb.append("　热床 ").append(Math.round(bed.optDouble("temperature", 0))).append("° / 目标 ").append(Math.round(bed.optDouble("target", 0))).append("°");
+        JSONObject th = f.optJSONObject("toolhead");
+        JSONArray pos = th == null ? null : th.optJSONArray("position");
+        if (pos != null && pos.length() >= 3) {
+            sb.append("\n位置 X ").append(fmt1(pos.optDouble(0))).append("  Y ").append(fmt1(pos.optDouble(1))).append("  Z ").append(fmt1(pos.optDouble(2)));
+        }
+        JSONObject pf = f.optJSONObject("part_fan");
+        JSONObject gm = f.optJSONObject("gcode_move");
+        JSONObject lt = f.optJSONObject("case_light_status");
+        sb.append("\n风扇 ").append(pf == null ? "—" : (Math.round(pf.optDouble("speed", 0) * 100) + "%"));
+        sb.append("　速度 ").append(gm == null ? "—" : (Math.round(gm.optDouble("speed_factor", 1) * 100) + "%"));
+        if (lt != null) {
+            cloudLightOn = lt.optBoolean("enable", false);
+            sb.append("　灯光 ").append(cloudLightOn ? "开" : "关");
+            if (cloudLightBtn != null) cloudLightBtn.setText(cloudLightOn ? "关灯" : "开灯");
+        }
+        cloudCtrlStatusTxt.setText(sb.toString());
+    }
+
+    String fmt1(double v) {
+        return String.format(Locale.US, "%.1f", v);
+    }
+
     // ---------- 控制页 ----------
     void controlPage() {
+        if (cloudOn()) { cloudControlPage(); return; }
         LinearLayout hd = new LinearLayout(this);
         hd.setOrientation(LinearLayout.HORIZONTAL);
         hd.setGravity(Gravity.CENTER_VERTICAL);

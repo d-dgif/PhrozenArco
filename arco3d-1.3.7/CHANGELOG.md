@@ -1,9 +1,24 @@
 # 更新日志
 
 > ARCO 3D（`com.arco.handy`）· 普罗森 Arco 手机远程控制 + 本地切片
-> 当前版本 1.3.21（versionCode 82）· 1.3.1 之前的改动已并入 1.3.1 条目
+> 当前版本 1.3.22（versionCode 83）· 1.3.1 之前的改动已并入 1.3.1 条目
 
-## 1.3.21（当前版本）
+## 1.3.22（当前版本）
+
+### 「控制」页走官方服务器通道（官方云控制接口）
+
+- 开着「官方服务器」时，底部「控制」页改为官方云版本，指令走 `POST /mobile/devices/{id}/control/...`（官方 App 同款接口），并在页面顶部每 3 秒读 `fdmStatus` 显示实时状态（状态 / 喷嘴与热床当前温度与目标 / X Y Z 位置 / 风扇 % / 速度 % / 灯光）。
+- 支持的云端控制（每个字段都实测并用 fdmStatus 回读验证过）：
+  - 点动 X± / Y± / Z±（`control/toolhead/move`：`{axis, offset, speed}`，Z 5mm/s、XY 10mm/s）
+  - 回原点（`control/toolhead/home`：`{axisArray:["x","y","z"]}`）、停止运动（`control/toolhead/stop`）
+  - 喷嘴 / 热床温度（`control/extruder/temperature`、`control/heater_bed/temperature`：`{temperature}`，填 0 关闭加热）
+  - 风扇 关 / 50% / 100%（`control/part_fan/speed`：`{speed:0-100}`，实测 100 → speed 1.0）
+  - 灯光 开 / 关（`control/case_light`：`{enable}`）、速度 50 / 80 / 100 / 120%（`control/speed`：`{speed}`，实测 50 → speed_factor 0.5）
+  - 所有请求体自动带自增的 `sequence`。
+- 官方云没有对应接口的功能（冲刷进退料、手动挤出、校准左右 Z、Z 偏移、解锁电机）在官方服务器模式下不再显示，页面底部说明需要时关掉「官方服务器」回本地连接。
+- 「设备」页官方云提示文案同步更新：控制请到「控制」页。
+
+## 1.3.21
 
 ### 官方实时画面：状态/诊断日志移到视频下方
 

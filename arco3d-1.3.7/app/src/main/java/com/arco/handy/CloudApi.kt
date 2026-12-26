@@ -46,6 +46,17 @@ object CloudApi {
     fun control(token: String, deviceId: String, action: String): JSONObject =
         call("POST", "/mobile/devices/" + deviceId + "/" + action, token, null)
 
+    /**
+     * 官方云控制指令：path 是 /mobile/devices/{id}/ 后面的部分，例如
+     *   control/toolhead/move（{axis,offset,speed,sequence}）、control/toolhead/home（{axisArray,sequence}）、
+     *   control/extruder/temperature（{temperature,sequence}）、control/heater_bed/temperature、
+     *   control/part_fan/speed（{speed:0-100,sequence}）、control/case_light（{enable,sequence}）、
+     *   control/speed（{speed:50-120,sequence}）、control/toolhead/stop（{sequence}）。
+     * 接口来自对官方 App JS bundle 的静态分析 + 实测（各字段的含义均用 fdmStatus 回读验证过）。
+     */
+    fun cloudCmd(token: String, deviceId: String, path: String, body: JSONObject): JSONObject =
+        call("POST", "/mobile/devices/" + deviceId + "/" + path, token, body)
+
     /** start_webrtc 的原始返回：HTTP 状态码 + 原始文本 + 解析后的 JSON（可能为空） */
     class RawResp(val httpCode: Int, val text: String, val json: JSONObject?)
 
