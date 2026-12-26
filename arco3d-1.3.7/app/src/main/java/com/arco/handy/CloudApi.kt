@@ -80,6 +80,17 @@ object CloudApi {
         return RawResp(code, text, obj)
     }
 
+    /** 官方 App 断开直播时会调 POST /mobile/devices/{id}/stoplive 释放会话 */
+    fun stopLiveRaw(token: String, deviceId: String): RawResp {
+        val (code, text) = callRaw("POST", "/mobile/devices/" + deviceId + "/stoplive", token, JSONObject())
+        val obj: JSONObject? = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            null
+        }
+        return RawResp(code, text, obj)
+    }
+
     private fun call(method: String, path: String, token: String?, body: JSONObject?): JSONObject {
         val (code, text) = callRaw(method, path, token, body)
         if (code == 401 || code == 403) throw ApiException(code, 5, "登录已过期，请重新登录")

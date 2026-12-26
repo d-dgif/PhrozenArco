@@ -64,7 +64,9 @@ class CloudLive(context: Context) {
     private var token = ""
     private var deviceId = ""
     private var sn = ""
+    private var attempt = 0
     private var lanIp = ""
+    private var lanTried = 0
     @Volatile private var lanCall: okhttp3.Call? = null
     @Volatile private var lanThread: Thread? = null
     private var ws: WebSocket? = null
@@ -90,19 +92,57 @@ class CloudLive(context: Context) {
             deviceId = if (dev != null) str(dev, "id") else ""
         }
         this.lanIp = str(device, "ip").trim()
-        h.post { startLanOrCloud() }
+        // 这台 ARCO 的摄像头画面需要转 180° 才是正的（和官方 App 对 ARCO 传 rotateDegree=180、本地连接页“翻转”默认开一致）
+        try { view.rotateDegree = 180 } catch (_: Throwable) {}
+        h.post { startCloud() }
     }
 
     // ———————————————————— 0. 打印机局域网摄像头（MJPEG over HTTP:81，和官方 App 同网时走这条） ————————————————————
-
-    private fun startLanOrCloud() {
+    private fun startCloud() {
         if (stopped) return
-        if (lanIp.isEmpty()) {
-            connectMobileSocket()
-            return
+        attempt = 0
+        lanTried = 0
+        beginCloudAttempt()
+    }
+
+    /** 开始一次官方云开流：先 /stoplive 清掉残留会话 → 再 /live，等 live 事件 → TUTK */
+    private fun beginCloudAttempt() {
+        if (stopped) return
+        attempt++
+        liveRequested = false
+        tutkStarted = false
+        liveTry = 0
+        liveResp = ""
+        setPhase("官方云开流（第 $attempt 次）")
+        setStatus(if (attempt == 1) "正在请求官方云开流…" else "正在重试官方云开流（第 $attempt 次）…")
+        val tk = token
+        val did = deviceId
+        Thread({
+            try { if (tk.isNotEmpty() && did.isNotEmpty()) CloudApi.stopLiveRaw(tk, did) } catch (_: Throwable) {}
+            h.post { if (!stopped) requestLive() }
+        }, "cloud-stoplive").start()
+    }
+
+    /** 失败时：未超过次数就稍等后整轮重来（stoplive → live → TUTK），否则提示失败 */
+    private fun failOrRetry(msg: String) {
+        if (stopped) return
+        Log.w(TAG, "attempt $attempt failed: $msg")
+        if (attempt < MAX_ATTEMPTS) {
+            setStatus("$msg\n正在自动重试（$attempt/$MAX_ATTEMPTS）…")
+            h.postDelayed({ if (!stopped) beginCloudAttempt() }, 2500)
+        } else if (lanIp.isNotEmpty() && lanTried < 1) {
+            lanTried++
+            setStatus("$msg\n官方云通道暂时没连上，改为尝试局域网摄像头…")
+            startLanFallback()
+        } else {
+            fail("$msg\n已自动重试 $MAX_ATTEMPTS 次")
         }
-        setPhase("检测打印机局域网摄像头")
-        setStatus("正在检测打印机局域网摄像头…")
+    }
+
+    /** 云通道整轮失败后兜底：探一下打印机 81 端口的局域网摄像头（和本地连接页同一条 MJPEG 流） */
+    private fun startLanFallback() {
+        if (stopped) return
+        setPhase("局域网摄像头（兜底）")
         val th = Thread({
             val ok = probeLanCamera()
             h.post {
@@ -110,9 +150,8 @@ class CloudLive(context: Context) {
                 if (ok) {
                     runLanMjpeg()
                 } else {
-                    Log.i(TAG, "LAN camera not reachable ($lanIp), fallback to official cloud")
-                    setStatus("局域网没连上打印机摄像头，改用官方云通道…")
-                    connectMobileSocket()
+                    Log.i(TAG, "LAN camera not reachable ($lanIp)")
+                    fail("官方云通道没连上，局域网也没探测到打印机摄像头")
                 }
             }
         }, "lan-probe")
@@ -120,7 +159,6 @@ class CloudLive(context: Context) {
         th.start()
     }
 
-    /** 探一下打印机 81 端口的摄像头快照接口，返回 true 表示局域网直连可用 */
     private fun probeLanCamera(): Boolean {
         var conn: java.net.HttpURLConnection? = null
         try {
@@ -409,35 +447,33 @@ class CloudLive(context: Context) {
             liveResp = "live→${r.httpCode}:${r.text.replace("\n", " ").take(60)}"
             Log.i(TAG, "POST /live ($deviceId) http=${r.httpCode} body=${r.text.take(300)}")
             if (r.httpCode !in 200..299) {
-                fail("官方云开流请求失败（HTTP ${r.httpCode}）")
+                failOrRetry("官方云开流请求失败（HTTP ${r.httpCode}）")
                 return
             }
             val st = r.json?.optInt("status", 0) ?: 0
             if (st != 0) {
-                fail("官方云开流被拒（status=$st）")
+                failOrRetry("官方云开流被拒（status=$st）")
                 return
             }
-            setStatus("已请求官方云开流，等待推送直播凭据…")
-            // 官方网页端收到 liveError 不会重发 /live，只会等后续 live 事件（约 6 秒后到）。
-            // 这里只在 40 秒后仍没收到 live 事件时兜底重试一次，避免像旧版那样 2.5 秒重发把 live 事件顶掉。
+            setStatus("官方云已受理开流，等待推送直播凭据…（第 $attempt/$MAX_ATTEMPTS 次）")
             scheduleLiveDeadline()
         } catch (t: Throwable) {
             Log.e(TAG, "requestLive failed", t)
-            fail("开流请求失败：" + (t.message ?: t.javaClass.simpleName))
+            failOrRetry("开流请求失败：" + (t.message ?: t.javaClass.simpleName))
         }
     }
 
     private fun scheduleLiveDeadline() {
         h.postDelayed({
             if (stopped || tutkStarted || tutkThread != null) return@postDelayed
-            Log.w(TAG, "no live event after 40s (liveTry=$liveTry)")
+            Log.w(TAG, "no live event after 25s (liveTry=$liveTry)")
             if (liveTry < 2) {
                 liveRequested = false
                 requestLive()
             } else {
-                fail("等了很久没收到官方云推送的直播凭据\n$liveResp")
+                failOrRetry("等了很久没收到官方云推送的直播凭据")
             }
-        }, 40000)
+        }, 25000)
     }
 
     private fun onLiveError(body: JSONObject) {
@@ -488,13 +524,13 @@ class CloudLive(context: Context) {
             val lic = TUTKGlobalAPIs.TUTK_SDK_Set_License_Key(LICENSE_KEY)
             Log.i(TAG, "TUTK_SDK_Set_License_Key=$lic")
             if (lic < 0) {
-                fail("TUTK 授权失败（$lic）")
+                failOrRetry("TUTK 授权失败（$lic）")
                 return
             }
             val reg = TUTKGlobalAPIs.TUTK_SDK_Set_Region(TUTKRegion.REGION_CN)
             Log.i(TAG, "TUTK_SDK_Set_Region=$reg")
             if (reg < 0) {
-                fail("TUTK 设置区域失败（$reg）")
+                failOrRetry("TUTK 设置区域失败（$reg）")
                 return
             }
             try {
@@ -516,19 +552,19 @@ class CloudLive(context: Context) {
             val ni = NebulaAPIs.Nebula_Initialize()
             Log.i(TAG, "Nebula_Initialize=$ni")
             if (ni < 0 && ni != -40032) {
-                fail("Nebula_Initialize=$ni")
+                failOrRetry("Nebula_Initialize=$ni")
                 return
             }
             val ii = IOTCAPIs.IOTC_Initialize2(0)
             Log.i(TAG, "IOTC_Initialize2=$ii")
             if (ii < 0 && ii != -3) {
-                fail("IOTC_Initialize2=$ii")
+                failOrRetry("IOTC_Initialize2=$ii")
                 return
             }
             val ai = AVAPIs.avInitialize(32)
             Log.i(TAG, "avInitialize=$ai")
             if (ai < 0 && ai != -20031) {
-                fail("avInitialize=$ai")
+                failOrRetry("avInitialize=$ai")
                 return
             }
 
@@ -539,27 +575,27 @@ class CloudLive(context: Context) {
             val nb = NebulaAPIs.Nebula_Client_New(udid, ctxArr)
             Log.i(TAG, "Nebula_Client_New=$nb")
             if (nb < 0) {
-                fail("Nebula_Client_New=$nb")
+                failOrRetry("Nebula_Client_New=$nb")
                 return
             }
             ctx = ctxArr[0]
             val ab = NebulaAbort()
             abort = ab
             val credOut = arrayOf("")
-            val bind = NebulaAPIs.Nebula_Client_Bind(ctx, pin, credOut, 5000, ab)
+            val bind = NebulaAPIs.Nebula_Client_Bind(ctx, pin, credOut, 12000, ab)
             Log.i(TAG, "Nebula_Client_Bind=$bind")
             if (bind < 0) {
-                fail("Nebula_Client_Bind=$bind")
+                failOrRetry("Nebula_Client_Bind=$bind（${nebulaErrText(bind)}）")
                 return
             }
             if (stopped) return
 
             setPhase("TUTK 连接打印机")
             setStatus("TUTK 正在连接打印机…")
-            sid = IOTCAPIs.IOTC_Client_Connect_By_Nebula(ctx, AM_TOKEN, RENT_REALM, 8000, ab)
+            sid = IOTCAPIs.IOTC_Client_Connect_By_Nebula(ctx, AM_TOKEN, RENT_REALM, 15000, ab)
             Log.i(TAG, "IOTC_Client_Connect_By_Nebula=$sid")
             if (sid < 0) {
-                fail("TUTK 连接打印机失败（$sid）")
+                failOrRetry("TUTK 连接打印机失败（$sid）${nebulaErrText(sid)}")
                 return
             }
             try {
@@ -585,7 +621,7 @@ class CloudLive(context: Context) {
             avIdx = AVAPIs.avClientStartEx(inCfg, outCfg)
             Log.i(TAG, "avClientStartEx=$avIdx")
             if (avIdx < 0) {
-                fail("avClientStartEx=$avIdx")
+                failOrRetry("avClientStartEx=$avIdx")
                 return
             }
             AVAPIs.avClientSetRecvBufMaxSize(avIdx, 3000)
@@ -594,7 +630,7 @@ class CloudLive(context: Context) {
             val jc = AVAPIs.avSendJSONCtrlRequest(avIdx, "{\"func\":\"startVideo\",\"args\":{\"value\":true}}", resp, 10)
             Log.i(TAG, "avSendJSONCtrlRequest=$jc resp=${resp[0].take(120)}")
             if (jc != 0) {
-                fail("startVideo 请求失败（$jc）")
+                failOrRetry("startVideo 请求失败（$jc）")
                 return
             }
             setPhase("等待视频帧")
@@ -602,7 +638,7 @@ class CloudLive(context: Context) {
             recvLoop(avIdx, rw, rh)
         } catch (t: Throwable) {
             Log.e(TAG, "tutkConnect error", t)
-            if (!stopped) fail("TUTK 异常：" + (t.message ?: t.javaClass.simpleName))
+            if (!stopped) failOrRetry("TUTK 异常：" + (t.message ?: t.javaClass.simpleName))
         } finally {
             running = false
             try { if (avIdx >= 0) AVAPIs.avClientStop(avIdx) } catch (_: Throwable) {}
@@ -616,6 +652,14 @@ class CloudLive(context: Context) {
             }
             Log.i(TAG, "tutk thread exit")
         }
+    }
+
+    private fun nebulaErrText(code: Int): String = when (code) {
+        -40004 -> "（官方云网关返回错误，可能是上一次会话没释放，已自动重试）"
+        -40001 -> "（请求超时）"
+        -40044 -> "（打印机还没准备好）"
+        -13, -1 -> "（打印机没有应答：确认打印机已开机联网，并在屏幕上开启远程控制）"
+        else -> ""
     }
 
     private fun recvLoop(avIdx: Int, rw: Int, rh: Int) {
@@ -842,7 +886,6 @@ class CloudLive(context: Context) {
                 fmt.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(s))
                 fmt.setByteBuffer("csd-1", java.nio.ByteBuffer.wrap(p))
                 fmt.setInteger("max-input-size", w * h * 2)
-                if (v.rotateDegree != 0) fmt.setInteger("rotation-degrees", v.rotateDegree)
                 val c = createCodec() ?: return false
                 c.configure(fmt, surface, null, 0)
                 c.start()
@@ -958,6 +1001,11 @@ class CloudLive(context: Context) {
         try { h.removeCallbacksAndMessages(null) } catch (_: Throwable) {}
         try { thread.quitSafely() } catch (_: Throwable) {}
         try { tutkThread?.interrupt() } catch (_: Throwable) {}
+        val tk = token
+        val did = deviceId
+        if (tk.isNotEmpty() && did.isNotEmpty()) {
+            Thread({ try { CloudApi.stopLiveRaw(tk, did) } catch (_: Throwable) {} }, "cloud-stop").start()
+        }
     }
 
     private fun str(o: JSONObject, key: String): String {
@@ -970,6 +1018,7 @@ class CloudLive(context: Context) {
         private const val TAG = "CloudLive"
         private const val SOCKET_URL = "wss://device.phrozen3d.com/socket.io/?EIO=4&transport=websocket"
         private const val VIDEO_BUF_SIZE = 2_000_000
+        private const val MAX_ATTEMPTS = 3
         @Volatile private var lastTutkThread: Thread? = null
 
         // 官方 PhrozenGO 2.6.0 内置的 TUTK/Kalay 授权串与 amToken（静态分析自 APK 的 JS bundle）
