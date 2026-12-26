@@ -1,9 +1,18 @@
 # 更新日志
 
 > ARCO 3D（`com.arco.handy`）· 普罗森 Arco 手机远程控制 + 本地切片
-> 当前版本 1.3.15（versionCode 76）· 1.3.1 之前的改动已并入 1.3.1 条目
+> 当前版本 1.3.16（versionCode 77）· 1.3.1 之前的改动已并入 1.3.1 条目
 
-## 1.3.15（当前版本）
+## 1.3.16（当前版本）
+
+### 官方服务器模式摄像头：优先直连打印机局域网 MJPEG，同时修掉 code=207 的真正原因
+
+- 用官方账号 + 官方原生库实测确认：这台 ARCO 的摄像头本身就在打印机局域网 81 端口上（Mainsail/Moonraker 的 `mjpegstreamer-adaptive`）：`http://<打印机IP>:81/webcam/?action=snapshot` 实测返回 200 + 146 KB 正常 JPEG，`/webcam/?action=stream` 是 `multipart/x-mixed-replace` 的 MJPEG 实时流——官方 App 能看画面走的就是这条局域网通道（云端设备列表里就带着 `ip` 字段，这台是 `192.168.137.125`）。
+- 新流程：官方服务器模式打开摄像头时，先用设备列表里的 `ip` 探测 `http://<ip>:81/webcam/?action=snapshot`（1.5 秒超时）——通了就直接拉 `/webcam/?action=stream` 的 MJPEG 流逐帧解码渲染（复用 `TutkCamView` 的 TextureView 画布，截图照旧）；探测失败或流断开再回退官方云 TUTK 通道。
+- 修掉手机端一直「code=207 黑屏」的直接原因：旧版收到 Socket.IO `liveError` 后 2.5 秒就重发 `POST /live`，把服务端随后（约 6 秒后）要推的 `live` 事件顶掉；现在与官方网页端一致——收到 `liveError` 只显示进度、不重发，只等 `live` 事件（40 秒仍没等到才兜底重试一次）。
+- 回退云通道时保留 1.3.15 的 TUTK 流程；虚拟环境经用户家庭网络实测：`/live` 事件能正常收到、`Nebula_Client_Bind` 成功、bridge 握手与开流信令都返回 200 OK（云端推流还要打印机屏幕开启「远程控制」且设备端应答，本轮实测这台机器 30 秒内未应答 → -13 超时，所以局域网直连才是这台机器的可靠通路）。
+
+## 1.3.15
 
 ### 官方云实时画面改走官方真正的通道：TUTK / Kalay Nebula P2P（不是 WebRTC）
 

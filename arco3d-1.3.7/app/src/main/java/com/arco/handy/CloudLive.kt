@@ -64,6 +64,9 @@ class CloudLive(context: Context) {
     private var token = ""
     private var deviceId = ""
     private var sn = ""
+    private var lanIp = ""
+    @Volatile private var lanCall: okhttp3.Call? = null
+    @Volatile private var lanThread: Thread? = null
     private var ws: WebSocket? = null
     private var http: OkHttpClient? = null
     private var tutkThread: Thread? = null
@@ -86,7 +89,204 @@ class CloudLive(context: Context) {
             val dev = device.optJSONObject("device")
             deviceId = if (dev != null) str(dev, "id") else ""
         }
-        h.post { connectMobileSocket() }
+        this.lanIp = str(device, "ip").trim()
+        h.post { startLanOrCloud() }
+    }
+
+    // ———————————————————— 0. 打印机局域网摄像头（MJPEG over HTTP:81，和官方 App 同网时走这条） ————————————————————
+
+    private fun startLanOrCloud() {
+        if (stopped) return
+        if (lanIp.isEmpty()) {
+            connectMobileSocket()
+            return
+        }
+        setPhase("检测打印机局域网摄像头")
+        setStatus("正在检测打印机局域网摄像头…")
+        val th = Thread({
+            val ok = probeLanCamera()
+            h.post {
+                if (stopped) return@post
+                if (ok) {
+                    runLanMjpeg()
+                } else {
+                    Log.i(TAG, "LAN camera not reachable ($lanIp), fallback to official cloud")
+                    setStatus("局域网没连上打印机摄像头，改用官方云通道…")
+                    connectMobileSocket()
+                }
+            }
+        }, "lan-probe")
+        lanThread = th
+        th.start()
+    }
+
+    /** 探一下打印机 81 端口的摄像头快照接口，返回 true 表示局域网直连可用 */
+    private fun probeLanCamera(): Boolean {
+        var conn: java.net.HttpURLConnection? = null
+        try {
+            conn = java.net.URL("http://$lanIp:81/webcam/?action=snapshot").openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 1500
+            conn.readTimeout = 2500
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "ARCO3D-Cloud/1.0")
+            val code = conn.responseCode
+            if (code != 200) return false
+            val ins = conn.inputStream
+            val sig = ByteArray(3)
+            var n = 0
+            while (n < 3) {
+                val r = ins.read(sig, n, 3 - n)
+                if (r < 0) break
+                n += r
+            }
+            try { ins.close() } catch (_: Throwable) {}
+            val ok = n >= 3 && (sig[0].toInt() and 255) == 0xFF && (sig[1].toInt() and 255) == 0xD8
+            Log.i(TAG, "LAN camera probe http=$code jpeg=$ok")
+            return ok
+        } catch (t: Throwable) {
+            Log.i(TAG, "LAN camera probe failed: " + (t.message ?: t.javaClass.simpleName))
+            return false
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun runLanMjpeg() {
+        if (stopped) return
+        setPhase("局域网摄像头直连（MJPEG）")
+        setStatus("已连上打印机局域网摄像头，正在接收画面…")
+        val th = Thread({ lanMjpegLoop() }, "lan-mjpeg")
+        lanThread = th
+        th.start()
+    }
+
+    private fun lanMjpegLoop() {
+        val v = view ?: return
+        try {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(2000, TimeUnit.MILLISECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .build()
+            val req = Request.Builder()
+                .url("http://$lanIp:81/webcam/?action=stream")
+                .header("User-Agent", "ARCO3D-Cloud/1.0")
+                .build()
+            val call = client.newCall(req)
+            lanCall = call
+            var frameNo = 0
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) throw java.io.IOException("HTTP " + resp.code())
+                val body = resp.body() ?: throw java.io.IOException("empty body")
+                val ins = body.byteStream()
+                val buf = ByteArray(256 * 1024)
+                var acc = ByteArray(512 * 1024)
+                var accLen = 0
+                var connectedNotified = false
+                var lastDraw = 0L
+                while (!stopped && !Thread.currentThread().isInterrupted) {
+                    val r = ins.read(buf)
+                    if (r < 0) break
+                    if (r == 0) continue
+                    if (accLen + r > acc.size) acc = acc.copyOf(Math.max(acc.size * 2, accLen + r))
+                    System.arraycopy(buf, 0, acc, accLen, r)
+                    accLen += r
+                    while (true) {
+                        val st = findJpegSoi(acc, accLen)
+                        if (st < 0) {
+                            // 没有找到帧头：保留最后 1KB 防止半个标记被截断
+                            if (accLen > 1024) {
+                                System.arraycopy(acc, accLen - 1024, acc, 0, 1024)
+                                accLen = 1024
+                            }
+                            break
+                        }
+                        val end = findJpegEoi(acc, st + 2, accLen)
+                        if (end < 0) {
+                            if (st > 0) {
+                                System.arraycopy(acc, st, acc, 0, accLen - st)
+                                accLen -= st
+                            }
+                            break
+                        }
+                        val flen = end - st
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastDraw >= 40) { // 最多约 25fps
+                            lastDraw = now
+                            val got = handleLanJpeg(acc, st, flen, v)
+                            if (got && !connectedNotified) {
+                                connectedNotified = true
+                                Log.i(TAG, "LAN first frame decoded (#$frameNo, $flen bytes)")
+                                main.post { if (!stopped) cb?.onConnected() }
+                            }
+                        }
+                        frameNo++
+                        val remain = accLen - end
+                        if (remain > 0) System.arraycopy(acc, end, acc, 0, remain)
+                        accLen = remain
+                    }
+                }
+            }
+            Log.i(TAG, "LAN stream ended (stopped=$stopped, frames=$frameNo)")
+        } catch (t: Throwable) {
+            if (!stopped) Log.w(TAG, "LAN stream error: " + (t.message ?: t.javaClass.simpleName))
+        } finally {
+            lanCall = null
+        }
+        if (!stopped) {
+            // 局域网流中断：回退到官方云通道
+            Log.i(TAG, "LAN stream closed, fallback to official cloud")
+            h.post {
+                if (!stopped) {
+                    setStatus("局域网摄像头已断开，改用官方云通道…")
+                    connectMobileSocket()
+                }
+            }
+        }
+    }
+
+    private fun findJpegSoi(b: ByteArray, len: Int): Int {
+        var i = 0
+        while (i + 2 < len) {
+            if ((b[i].toInt() and 255) == 0xFF && (b[i + 1].toInt() and 255) == 0xD8 && (b[i + 2].toInt() and 255) == 0xFF) return i
+            i++
+        }
+        return -1
+    }
+
+    /** 返回 EOI(FF D9) 之后的下标；没找到返回 -1 */
+    private fun findJpegEoi(b: ByteArray, from: Int, len: Int): Int {
+        var i = from
+        while (i + 1 < len) {
+            if ((b[i].toInt() and 255) == 0xFF && (b[i + 1].toInt() and 255) == 0xD9) return i + 2
+            i++
+        }
+        return -1
+    }
+
+    private fun handleLanJpeg(buf: ByteArray, off: Int, len: Int, v: TutkCamView): Boolean {
+        try {
+            val opts = BitmapFactory.Options()
+            opts.inJustDecodeBounds = true
+            BitmapFactory.decodeByteArray(buf, off, len, opts)
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) return false
+            if (!v.usingMjpegTarget) {
+                v.mjpegWidth = opts.outWidth
+                v.mjpegHeight = opts.outHeight
+                v.switchToMjpegTarget()
+            }
+            val o2 = BitmapFactory.Options()
+            o2.inPreferredConfig = Bitmap.Config.RGB_565
+            var s = 1
+            while (opts.outWidth / (s * 2) >= 640) s *= 2
+            o2.inSampleSize = s
+            val bmp = BitmapFactory.decodeByteArray(buf, off, len, o2) ?: return false
+            main.post {
+                if (!stopped) v.drawMjpegFrame(bmp) else try { bmp.recycle() } catch (_: Throwable) {}
+            }
+            return true
+        } catch (_: Throwable) {
+            return false
+        }
     }
 
     private fun setPhase(p: String) {
@@ -217,33 +417,34 @@ class CloudLive(context: Context) {
                 fail("官方云开流被拒（status=$st）")
                 return
             }
-            setStatus("已请求官方云开流，等待推送直播凭据…（第 $liveTry 次）")
-            // 兜底：服务端偶尔会推 liveError 后自己重试；如果 15 秒还没收到 live 事件，再催一次
-            h.postDelayed({
-                if (!stopped && !tutkStarted && tutkThread == null) {
-                    Log.w(TAG, "no live event yet, retry /live")
-                    liveRequested = false
-                    if (liveTry < 5) requestLive() else fail("等了很久没收到官方云推送的直播凭据\n$liveResp")
-                }
-            }, 15000)
+            setStatus("已请求官方云开流，等待推送直播凭据…")
+            // 官方网页端收到 liveError 不会重发 /live，只会等后续 live 事件（约 6 秒后到）。
+            // 这里只在 40 秒后仍没收到 live 事件时兜底重试一次，避免像旧版那样 2.5 秒重发把 live 事件顶掉。
+            scheduleLiveDeadline()
         } catch (t: Throwable) {
             Log.e(TAG, "requestLive failed", t)
             fail("开流请求失败：" + (t.message ?: t.javaClass.simpleName))
         }
     }
 
+    private fun scheduleLiveDeadline() {
+        h.postDelayed({
+            if (stopped || tutkStarted || tutkThread != null) return@postDelayed
+            Log.w(TAG, "no live event after 40s (liveTry=$liveTry)")
+            if (liveTry < 2) {
+                liveRequested = false
+                requestLive()
+            } else {
+                fail("等了很久没收到官方云推送的直播凭据\n$liveResp")
+            }
+        }, 40000)
+    }
+
     private fun onLiveError(body: JSONObject) {
         val code = body.optInt("code", 0)
         Log.w(TAG, "liveError code=$code")
+        // 与官方网页端一致：收到 liveError 只等待，不重发 /live（服务端准备好后会推 live 事件）
         setStatus("官方云正在准备打印机的视频通道（code=$code）…")
-        // 等 2.5 秒再催一次 /live（最多 5 次）
-        h.postDelayed({
-            if (!stopped && tutkThread == null) {
-                liveRequested = false
-                if (liveTry < 5) requestLive()
-                else fail("官方云一直返回 liveError（code=$code）\n$liveResp")
-            }
-        }, 2500)
     }
 
     private fun onLiveEvent(body: JSONObject) {
@@ -747,6 +948,9 @@ class CloudLive(context: Context) {
         stopped = true
         running = false
         cb = null
+        try { lanCall?.cancel() } catch (_: Throwable) {}
+        lanCall = null
+        try { lanThread?.interrupt() } catch (_: Throwable) {}
         try { abort?.abort() } catch (_: Throwable) {}
         try { ws?.close(1000, "bye") } catch (_: Throwable) {}
         ws = null
