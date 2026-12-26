@@ -622,12 +622,38 @@ class CloudLive(context: Context) {
                 return
             }
             ctx = ctxArr[0]
-            val ab = NebulaAbort()
-            abort = ab
-            val credOut = arrayOf("")
-            val bind = NebulaAPIs.Nebula_Client_Bind(ctx, pin, credOut, 12000, ab)
-            Log.i(TAG, "Nebula_Client_Bind=$bind")
-            diagLine("bind=$bind")
+            // 绑定接口在 live 事件刚下发时会偶发 code 1006 "udid login expiration"（SDK 映射成 -40044 / -40042），
+            // 实测用同一对 udid/pinCode 等 1~2 秒重试就能成功；所以这里原地重试绑定，而不是立刻放弃整轮开流。
+            var bind = -1
+            var bindTry = 0
+            val bindStart = SystemClock.elapsedRealtime()
+            while (true) {
+                if (stopped) return
+                bindTry++
+                val ab = NebulaAbort()
+                abort = ab
+                val credOut = arrayOf("")
+                bind = NebulaAPIs.Nebula_Client_Bind(ctx, pin, credOut, BIND_TIMEOUT_MS, ab)
+                Log.i(TAG, "Nebula_Client_Bind#$bindTry=$bind")
+                diagLine("bind#$bindTry=$bind")
+                if (bind >= 0) break
+                val retryable = bind == -40044 || bind == -40042 || bind == -40001
+                val spent = SystemClock.elapsedRealtime() - bindStart
+                if (!retryable || bindTry >= BIND_MAX_TRIES || spent > BIND_BUDGET_MS) break
+                setStatus("绑定服务器还没同步到本次凭据（$bind），稍后重试（第 ${bindTry + 1}/$BIND_MAX_TRIES 次）…")
+                try { if (ctx != 0L) NebulaAPIs.Nebula_Client_Delete(ctx) } catch (_: Throwable) {}
+                ctx = 0L
+                try { Thread.sleep(BIND_RETRY_GAP_MS) } catch (_: InterruptedException) { return }
+                if (stopped) return
+                val c2 = LongArray(1)
+                val nr = NebulaAPIs.Nebula_Client_New(udid, c2)
+                Log.i(TAG, "Nebula_Client_New(retry $bindTry)=$nr")
+                if (nr < 0) {
+                    bind = nr
+                    break
+                }
+                ctx = c2[0]
+            }
             if (bind < 0) {
                 failOrRetry("Nebula_Client_Bind=$bind（${nebulaErrText(bind)}）")
                 return
@@ -636,9 +662,21 @@ class CloudLive(context: Context) {
 
             setPhase("TUTK 连接打印机")
             setStatus("TUTK 正在连接打印机…")
-            sid = IOTCAPIs.IOTC_Client_Connect_By_Nebula(ctx, AM_TOKEN, RENT_REALM, 15000, ab)
-            Log.i(TAG, "IOTC_Client_Connect_By_Nebula=$sid")
-            diagLine("connect=$sid")
+            var connTry = 0
+            while (true) {
+                if (stopped) return
+                connTry++
+                val ab2 = NebulaAbort()
+                abort = ab2
+                sid = IOTCAPIs.IOTC_Client_Connect_By_Nebula(ctx, AM_TOKEN, RENT_REALM, CONNECT_TIMEOUT_MS, ab2)
+                Log.i(TAG, "IOTC_Client_Connect_By_Nebula#$connTry=$sid")
+                diagLine("connect#$connTry=$sid")
+                // -40004 = 云网桥接口偶发 HTTP 非 2xx，-40001 = 请求超时，都可以原地再试一次
+                val connRetryable = sid == -40004 || sid == -40001
+                if (sid >= 0 || !connRetryable || connTry >= CONNECT_MAX_TRIES) break
+                setStatus("连接打印机网关偶发错误（$sid），稍后重试（第 ${connTry + 1}/$CONNECT_MAX_TRIES 次）…")
+                try { Thread.sleep(CONNECT_RETRY_GAP_MS) } catch (_: InterruptedException) { return }
+            }
             if (sid < 0) {
                 failOrRetry("TUTK 连接打印机失败（$sid）${nebulaErrText(sid)}")
                 return
@@ -704,7 +742,8 @@ class CloudLive(context: Context) {
     private fun nebulaErrText(code: Int): String = when (code) {
         -40004 -> "（官方云网关返回错误，可能是上一次会话没释放，已自动重试）"
         -40001 -> "（请求超时）"
-        -40044 -> "（打印机还没准备好）"
+        -40044 -> "（绑定服务器还没同步到本次凭据，已原地重试）"
+        -40042 -> "（绑定请求被拒绝，已原地重试）"
         -13, -1 -> "（打印机没有应答：确认打印机已开机联网，并在屏幕上开启远程控制）"
         else -> ""
     }
@@ -1066,6 +1105,15 @@ class CloudLive(context: Context) {
         private const val SOCKET_URL = "wss://device.phrozen3d.com/socket.io/?EIO=4&transport=websocket"
         private const val VIDEO_BUF_SIZE = 2_000_000
         private const val MAX_ATTEMPTS = 3
+        // Nebula 绑定原地重试：绑定接口在 live 事件刚下发时会偶发 code 1006（-40044），1~2 秒后重试即成功
+        private const val BIND_TIMEOUT_MS = 15000
+        private const val BIND_MAX_TRIES = 5
+        private const val BIND_BUDGET_MS = 45000L
+        private const val BIND_RETRY_GAP_MS = 1500L
+        // TUTK 连接偶发网关错误（-40004）/超时（-40001）时原地重试
+        private const val CONNECT_TIMEOUT_MS = 15000
+        private const val CONNECT_MAX_TRIES = 3
+        private const val CONNECT_RETRY_GAP_MS = 2000L
         @Volatile private var lastTutkThread: Thread? = null
 
         // 官方 PhrozenGO 2.6.0 内置的 TUTK/Kalay 授权串与 amToken（静态分析自 APK 的 JS bundle）
