@@ -26,6 +26,61 @@ object CloudApi {
         return token
     }
 
+    /** 注册前发邮箱验证码：POST /mobile/getVerifyCode {"email"}（官方 App 注册页同款接口） */
+    fun getVerifyCode(email: String): JSONObject {
+        val body = JSONObject().put("email", email)
+        return callNoAuth("/mobile/getVerifyCode", body)
+    }
+
+    /**
+     * 注册 PhrozenGO 账号：POST /mobile/regist {"userName","email","password","verifyCode"}。
+     * 成功返回 status=0；status=3 验证码错误、status=4 邮箱已注册等与登录接口同一套状态码。
+     */
+    fun register(userName: String, email: String, password: String, verifyCode: String): JSONObject {
+        val body = JSONObject()
+            .put("userName", userName)
+            .put("email", email)
+            .put("password", password)
+            .put("verifyCode", verifyCode)
+        return callNoAuth("/mobile/regist", body)
+    }
+
+    /** 不用 token 的 POST（登录 / 注册 / 发验证码）：2xx 且 status==0 才算成功，其余按 status 或校验信息报错 */
+    private fun callNoAuth(path: String, body: JSONObject): JSONObject {
+        val (code, text) = callRaw("POST", path, null, body)
+        val obj: JSONObject? = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            null
+        }
+        if (obj == null) {
+            if (code == 429) throw ApiException(code, 429, "请求太频繁，请稍后再试")
+            if (code == 404) throw ApiException(code, 404, "官方接口不存在（可能已调整）")
+            throw ApiException(code, -1, "服务器返回异常（HTTP $code）")
+        }
+        val st = obj.optInt("status", -1)
+        if (code in 200..299 && st == 0) return obj
+        if (st > 0) throw ApiException(code, st, statusText(st))
+        // NestJS 参数校验错误：{"message":["email must be an email"],"error":"Bad Request","statusCode":400}
+        val arr = obj.optJSONArray("message")
+        val msg = arr?.optString(0, "")?.takeIf { it.isNotEmpty() } ?: obj.optString("message", "")
+        if (msg.isNotEmpty()) throw ApiException(code, -1, validationText(msg))
+        if (code == 429) throw ApiException(code, 429, "请求太频繁，请稍后再试")
+        throw ApiException(code, st, "操作失败（HTTP $code）")
+    }
+
+    private fun validationText(msg: String): String {
+        val m = msg.lowercase()
+        return when {
+            m.contains("email") -> "邮箱格式不对"
+            m.contains("password") -> "密码需为 8-16 位"
+            m.contains("verifycode") || m.contains("verify_code") -> "请填写邮箱验证码"
+            m.contains("username") || m.contains("user_name") -> "请填写用户名"
+            m.contains("code") && m.contains("verif") -> "验证码不正确或已过期"
+            else -> "提交的信息有误：" + msg
+        }
+    }
+
     /** 返回云端的设备数组，每个元素含 id / sn / name / state / currentLayer / totalLayer / ... */
     fun devices(token: String): List<JSONObject> {
         val obj = call("GET", "/mobile/devices?offset=0&count=50", token, null)
@@ -126,6 +181,8 @@ object CloudApi {
             conn.readTimeout = 15000
             conn.setRequestProperty("Accept", "application/json")
             conn.setRequestProperty("User-Agent", "ARCO3D-Cloud/1.0")
+            conn.setRequestProperty("Origin", "https://device.phrozen3d.com")
+            conn.setRequestProperty("Referer", "https://device.phrozen3d.com/")
             if (!token.isNullOrEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token)
             if (body != null) {
                 conn.doOutput = true

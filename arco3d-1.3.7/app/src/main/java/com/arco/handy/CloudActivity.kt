@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Patterns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -126,6 +127,7 @@ private fun CloudRoot(prefs: SharedPreferences, onClose: () -> Unit) {
     var email by remember { mutableStateOf(prefs.getString("email", "").orEmpty()) }
     var loginMsg by remember { mutableStateOf("") }
     var scanMode by remember { mutableStateOf(false) }
+    var registerMode by remember { mutableStateOf(false) }
     var pendingQr by remember { mutableStateOf<String?>(null) }
 
     when {
@@ -134,10 +136,21 @@ private fun CloudRoot(prefs: SharedPreferences, onClose: () -> Unit) {
             onScanned = { txt -> scanMode = false; pendingQr = txt }
         )
 
+        token.isEmpty() && registerMode -> RegisterScreen(
+            initialEmail = email,
+            onBack = { registerMode = false },
+            onRegistered = { e ->
+                registerMode = false
+                email = e
+                loginMsg = "注册成功，请用新账号登录"
+            }
+        )
+
         token.isEmpty() -> LoginScreen(
             initialEmail = email,
             msg = loginMsg,
             onClose = onClose,
+            onGoRegister = { loginMsg = ""; registerMode = true },
             onLoggedIn = { t, e ->
                 prefs.edit().putString("token", t).putString("email", e).apply()
                 token = t
@@ -178,6 +191,7 @@ private fun LoginScreen(
     initialEmail: String,
     msg: String,
     onClose: () -> Unit,
+    onGoRegister: () -> Unit,
     onLoggedIn: (String, String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -247,15 +261,204 @@ private fun LoginScreen(
         ) {
             Text(if (busy) "登录中…" else "登录", fontSize = 15.sp, fontWeight = FontWeight.Medium)
         }
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onGoRegister, enabled = !busy) {
+                Text("没有账号？点这里注册", color = C_ACCENT, fontSize = 13.sp)
+            }
+        }
         if (err.isNotEmpty()) {
             Spacer(Modifier.height(10.dp))
             Text(err, color = C_ERR, fontSize = 13.sp)
         }
         Spacer(Modifier.height(18.dp))
         Text(
-            "账号就是 PhrozenGO App 的账号（邮箱 + 密码），没有的话先在官方 App 里注册。\n\n" +
+            "账号就是 PhrozenGO App 的账号（邮箱 + 密码），没有账号可以直接点上面的「点这里注册」，用邮箱验证码注册。\n\n" +
                 "这一页负责登录、扫码绑定和账号管理；绑定好之后，回到设备页打开「官方服务器」开关，设备页就能看官方云的实时状态、官方摄像头实时画面 / 截图，并做暂停 / 继续 / 停止。点动、温度、Z 偏移等还是走原生的本地连接。\n\n" +
                 "官方接口未公开，属于逆向调用，官方更新后可能失效。",
+            fontSize = 12.sp,
+            color = C_SUB,
+            lineHeight = 18.sp
+        )
+    }
+}
+
+// ---------------------------------------------------------------- 注册页（官方 App 同款注册接口）
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RegisterScreen(
+    initialEmail: String,
+    onBack: () -> Unit,
+    onRegistered: (String) -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var userName by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf(initialEmail) }
+    var pwd by remember { mutableStateOf("") }
+    var pwd2 by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var sending by remember { mutableStateOf(false) }
+    var countdown by remember { mutableStateOf(0) }
+    var err by remember { mutableStateOf("") }
+    var info by remember { mutableStateOf("") }
+
+    val emailOk = Patterns.EMAIL_ADDRESS.matcher(email.trim()).matches()
+
+    LaunchedEffect(countdown) {
+        if (countdown > 0) {
+            delay(1000)
+            countdown -= 1
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(C_BG)
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("注册 Phrozen 账号", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = C_TXT, modifier = Modifier.weight(1f))
+            TextButton(onClick = onBack, enabled = !busy) { Text("返回登录", color = C_SUB) }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text("和官方 PhrozenGO App 是同一套账号，注册接口与官方 App 注册页一致", fontSize = 13.sp, color = C_SUB)
+        Spacer(Modifier.height(18.dp))
+
+        OutlinedTextField(
+            value = userName,
+            onValueChange = { userName = it.trim() },
+            label = { Text("用户名") },
+            singleLine = true,
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = email,
+            onValueChange = { email = it.trim() },
+            label = { Text("邮箱") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = pwd,
+            onValueChange = { pwd = it },
+            label = { Text("密码（8-16 位）") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = pwd2,
+            onValueChange = { pwd2 = it },
+            label = { Text("再次输入密码") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            colors = fieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = code,
+                onValueChange = { code = it.trim() },
+                label = { Text("邮箱验证码") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                colors = fieldColors(),
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            TextButton(
+                onClick = {
+                    if (!emailOk) {
+                        err = "邮箱格式不对"
+                        return@TextButton
+                    }
+                    sending = true
+                    err = ""
+                    info = ""
+                    scope.launch {
+                        try {
+                            withContext(Dispatchers.IO) { CloudApi.getVerifyCode(email.trim()) }
+                            info = "验证码已发送到 " + email.trim() + "，请查收邮箱"
+                            countdown = 60
+                        } catch (e: CloudApi.ApiException) {
+                            err = e.message ?: "发送失败"
+                        } catch (e: Exception) {
+                            err = "发送失败：" + (e.message ?: e.javaClass.simpleName)
+                        }
+                        sending = false
+                    }
+                },
+                enabled = emailOk && countdown == 0 && !sending && !busy
+            ) {
+                Text(
+                    if (sending) "发送中…" else if (countdown > 0) countdown.toString() + "s 后重发" else "获取验证码",
+                    color = if (emailOk && countdown == 0 && !sending) C_ACCENT else C_SUB,
+                    fontSize = 13.sp
+                )
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = {
+                err = ""
+                info = ""
+                when {
+                    userName.isBlank() -> err = "请填写用户名"
+                    !emailOk -> err = "邮箱格式不对"
+                    pwd.length !in 8..16 -> err = "密码需为 8-16 位"
+                    pwd != pwd2 -> err = "两次输入的密码不一致"
+                    code.isBlank() -> err = "请先获取并填写邮箱验证码"
+                    else -> {
+                        busy = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { CloudApi.register(userName.trim(), email.trim(), pwd, code.trim()) }
+                                onRegistered(email.trim())
+                            } catch (e: CloudApi.ApiException) {
+                                err = e.message ?: "注册失败"
+                            } catch (e: Exception) {
+                                err = "注册失败：" + (e.message ?: e.javaClass.simpleName)
+                            }
+                            busy = false
+                        }
+                    }
+                }
+            },
+            enabled = !busy,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = C_ACCENT, contentColor = Color.White, disabledContainerColor = C_CARD2, disabledContentColor = C_SUB),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Text(if (busy) "注册中…" else "注册", fontSize = 15.sp, fontWeight = FontWeight.Medium)
+        }
+        if (info.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text(info, color = C_INFO, fontSize = 13.sp)
+        }
+        if (err.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text(err, color = C_ERR, fontSize = 13.sp)
+        }
+        Spacer(Modifier.height(18.dp))
+        Text(
+            "注册就是官方 PhrozenGO 的账号（用户名 + 邮箱 + 密码），验证码会发到填写的邮箱里。\n\n" +
+                "注册成功后回到登录页用邮箱 + 密码登录即可；官方接口未公开，属于逆向调用，官方更新后可能失效。",
             fontSize = 12.sp,
             color = C_SUB,
             lineHeight = 18.sp
