@@ -333,10 +333,12 @@ public class MainActivity extends androidx.activity.ComponentActivity {
         } catch (Throwable t) {
             cloudCamView = null;
         }
-        cloudCamStatus = tv("等待连接…", 12, Color.WHITE, false);
-        FrameLayout.LayoutParams csp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
-        frame.addView(cloudCamStatus, csp);
         c2.addView(frame, new LinearLayout.LayoutParams(-1, dp(220)));
+        // 状态/诊断日志放在画面下方，不再叠在视频上遮住画面
+        cloudCamStatus = tv("等待连接…", 11, SUB, false);
+        cloudCamStatus.setLineSpacing(0, 1.2f);
+        cloudCamStatus.setPadding(dp(2), dp(8), dp(2), 0);
+        c2.addView(cloudCamStatus, new LinearLayout.LayoutParams(-1, -2));
 
         c2.addView(tv("官方云的实时画面和截图走打印机的远程推流，机器离线或没开远程控制时没有画面。", 11, SUB, false));
         addCard(c2);

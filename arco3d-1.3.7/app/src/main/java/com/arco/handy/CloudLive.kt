@@ -795,7 +795,12 @@ class CloudLive(context: Context) {
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastMjpegDraw >= 66) {
                         lastMjpegDraw = now
-                        handleMjpeg(videoBuf, ret, rw, rh)
+                        val drew = handleMjpeg(videoBuf, ret, rw, rh)
+                        if (drew && !connectedNotified) {
+                            connectedNotified = true
+                            Log.i(TAG, "first mjpeg frame drawn")
+                            setStatus("官方实时画面已连接")
+                        }
                     }
                 } else {
                     val got = decoder.handle(videoBuf, ret)
@@ -826,9 +831,9 @@ class CloudLive(context: Context) {
         else -> "UNKNOWN"
     }
 
-    private fun handleMjpeg(buf: ByteArray, len: Int, rw: Int, rh: Int) {
-        val v = view ?: return
-        if (!v.usingMjpegTarget || !v.textureReady) return
+    private fun handleMjpeg(buf: ByteArray, len: Int, rw: Int, rh: Int): Boolean {
+        val v = view ?: return false
+        if (!v.usingMjpegTarget || !v.textureReady) return false
         try {
             val opts = BitmapFactory.Options()
             opts.inJustDecodeBounds = true
@@ -836,9 +841,11 @@ class CloudLive(context: Context) {
             val o2 = BitmapFactory.Options()
             o2.inPreferredConfig = Bitmap.Config.RGB_565
             o2.inSampleSize = sampleSize(opts, if (rw > 0) rw else 1280, if (rh > 0) rh else 720)
-            val bmp = BitmapFactory.decodeByteArray(buf, 0, len, o2) ?: return
+            val bmp = BitmapFactory.decodeByteArray(buf, 0, len, o2) ?: return false
             main.post { if (!stopped) v.drawMjpegFrame(bmp) else try { bmp.recycle() } catch (_: Throwable) {} }
+            return true
         } catch (_: Throwable) {
+            return false
         }
     }
 
