@@ -78,6 +78,18 @@ class CloudLive(context: Context) {
     private var tutkStarted = false
     private var phase = "启动中"
     private var liveResp = ""
+    private val diag = ArrayDeque<String>()
+
+    /** 屏幕诊断用的短日志（最多 7 条），帮助定位卡在哪一步 */
+    private fun diagLine(entry: String) {
+        val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        synchronized(diag) {
+            diag.addLast("$t $entry")
+            while (diag.size > 7) diag.removeFirst()
+        }
+    }
+
+    private fun diagText(): String = synchronized(diag) { diag.joinToString("\n") }
 
     /** 开始连接：device 是官方 /mobile/devices 返回的那台设备（用列表里的 id 和 sn） */
     fun start(token: String, device: JSONObject, view: TutkCamView, cb: Callback) {
@@ -114,11 +126,13 @@ class CloudLive(context: Context) {
         liveTry = 0
         liveResp = ""
         setPhase("官方云开流（第 $attempt 次）")
+        diagLine("attempt $attempt")
         setStatus(if (attempt == 1) "正在请求官方云开流…" else "正在重试官方云开流（第 $attempt 次）…")
         val tk = token
         val did = deviceId
         Thread({
             try { if (tk.isNotEmpty() && did.isNotEmpty()) CloudApi.stopLiveRaw(tk, did) } catch (_: Throwable) {}
+            try { Thread.sleep(1000) } catch (_: InterruptedException) {}
             h.post { if (!stopped) requestLive() }
         }, "cloud-stoplive").start()
     }
@@ -333,7 +347,9 @@ class CloudLive(context: Context) {
     }
 
     private fun setStatus(s: String) {
-        main.post { if (!stopped) cb?.onStatus(s) }
+        val d = diagText()
+        val full = if (d.isEmpty()) s else "$s\n\n$d"
+        main.post { if (!stopped) cb?.onStatus(full) }
     }
 
     private fun fail(msg: String) {
@@ -360,6 +376,7 @@ class CloudLive(context: Context) {
             val socket = client.newWebSocket(req, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     Log.i(TAG, "mobile ws open: " + response.code())
+                    h.post { diagLine("ws open ${response.code()}") }
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -369,6 +386,8 @@ class CloudLive(context: Context) {
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     h.post {
                         if (!stopped && ws === webSocket) {
+                            diagLine("ws closed $code")
+                            liveRequested = false
                             setStatus("通知通道已断开（$code），正在重连…")
                             ws = null
                             h.postDelayed({ if (!stopped) connectMobileSocket() }, 2000)
@@ -380,6 +399,8 @@ class CloudLive(context: Context) {
                     Log.w(TAG, "mobile ws failure: " + t.message)
                     h.post {
                         if (!stopped && ws === webSocket) {
+                            diagLine("ws fail")
+                            liveRequested = false
                             ws = null
                             h.postDelayed({ if (!stopped) connectMobileSocket() }, 2500)
                         }
@@ -410,6 +431,7 @@ class CloudLive(context: Context) {
 
             text.startsWith("40/mobile") -> {
                 Log.i(TAG, "mobile namespace connected")
+                diagLine("ns connected")
                 setPhase("通知通道已连接，请求开流")
                 requestLive()
             }
@@ -446,6 +468,7 @@ class CloudLive(context: Context) {
             val r = CloudApi.startLiveRaw(token, deviceId, "cn")
             liveResp = "live→${r.httpCode}:${r.text.replace("\n", " ").take(60)}"
             Log.i(TAG, "POST /live ($deviceId) http=${r.httpCode} body=${r.text.take(300)}")
+            diagLine("/live ${r.httpCode}")
             if (r.httpCode !in 200..299) {
                 failOrRetry("官方云开流请求失败（HTTP ${r.httpCode}）")
                 return
@@ -466,19 +489,20 @@ class CloudLive(context: Context) {
     private fun scheduleLiveDeadline() {
         h.postDelayed({
             if (stopped || tutkStarted || tutkThread != null) return@postDelayed
-            Log.w(TAG, "no live event after 25s (liveTry=$liveTry)")
+            Log.w(TAG, "no live event after 20s (liveTry=$liveTry)")
             if (liveTry < 2) {
                 liveRequested = false
                 requestLive()
             } else {
                 failOrRetry("等了很久没收到官方云推送的直播凭据")
             }
-        }, 25000)
+        }, 20000)
     }
 
     private fun onLiveError(body: JSONObject) {
         val code = body.optInt("code", 0)
         Log.w(TAG, "liveError code=$code")
+        diagLine("liveError $code")
         // 与官方网页端一致：收到 liveError 只等待，不重发 /live（服务端准备好后会推 live 事件）
         setStatus("官方云正在准备打印机的视频通道（code=$code）…")
     }
@@ -489,6 +513,7 @@ class CloudLive(context: Context) {
         val w = body.optInt("resolutionWidth", 1280)
         val hh = body.optInt("resolutionHeight", 720)
         Log.i(TAG, "live event: udid=${udid.length}ch pin=${pin.length}ch res=${w}x$hh")
+        diagLine("live udid=${udid.length} pin=${pin.length}")
         if (udid.isEmpty() || pin.isEmpty()) {
             fail("官方云返回的直播凭据不完整（udid/pinCode 为空）")
             return
@@ -584,6 +609,7 @@ class CloudLive(context: Context) {
             val credOut = arrayOf("")
             val bind = NebulaAPIs.Nebula_Client_Bind(ctx, pin, credOut, 12000, ab)
             Log.i(TAG, "Nebula_Client_Bind=$bind")
+            diagLine("bind=$bind")
             if (bind < 0) {
                 failOrRetry("Nebula_Client_Bind=$bind（${nebulaErrText(bind)}）")
                 return
@@ -594,6 +620,7 @@ class CloudLive(context: Context) {
             setStatus("TUTK 正在连接打印机…")
             sid = IOTCAPIs.IOTC_Client_Connect_By_Nebula(ctx, AM_TOKEN, RENT_REALM, 15000, ab)
             Log.i(TAG, "IOTC_Client_Connect_By_Nebula=$sid")
+            diagLine("connect=$sid")
             if (sid < 0) {
                 failOrRetry("TUTK 连接打印机失败（$sid）${nebulaErrText(sid)}")
                 return
@@ -620,6 +647,7 @@ class CloudLive(context: Context) {
             val outCfg = St_AVClientStartOutConfig()
             avIdx = AVAPIs.avClientStartEx(inCfg, outCfg)
             Log.i(TAG, "avClientStartEx=$avIdx")
+            diagLine("av=$avIdx")
             if (avIdx < 0) {
                 failOrRetry("avClientStartEx=$avIdx")
                 return
@@ -629,6 +657,7 @@ class CloudLive(context: Context) {
             val resp = arrayOf("")
             val jc = AVAPIs.avSendJSONCtrlRequest(avIdx, "{\"func\":\"startVideo\",\"args\":{\"value\":true}}", resp, 10)
             Log.i(TAG, "avSendJSONCtrlRequest=$jc resp=${resp[0].take(120)}")
+            diagLine("startVideo=$jc")
             if (jc != 0) {
                 failOrRetry("startVideo 请求失败（$jc）")
                 return

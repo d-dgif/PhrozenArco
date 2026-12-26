@@ -1,9 +1,17 @@
 # 更新日志
 
 > ARCO 3D（`com.arco.handy`）· 普罗森 Arco 手机远程控制 + 本地切片
-> 当前版本 1.3.17（versionCode 78）· 1.3.1 之前的改动已并入 1.3.1 条目
+> 当前版本 1.3.18（versionCode 79）· 1.3.1 之前的改动已并入 1.3.1 条目
 
-## 1.3.17（当前版本）
+## 1.3.18（当前版本）
+
+### 官方云通道：屏幕诊断 + 通知通道重连后补发 /live + stoplive 后等待 1 秒
+
+- 摄像头黑屏状态文字下面加 7 行诊断：`ws open / ns connected / /live 状态码 / liveError 码 / live udid=106 pin=4 / bind= / connect= / av= / startVideo=`（带时间），能直接看出卡在哪一步。
+- 修复：Socket.IO 通知通道中途断开时 `liveRequested` 没复位，重连后不会补发 `/live`（会一直等不到 live 推送）——现在断开/失败时复位并在重连后自动补发。
+- `POST /stoplive` 之后等 1 秒再 `POST /live`；等 live 推送的超时从 25 秒缩到 20 秒。
+
+## 1.3.17
 
 ### 官方服务器通道（TUTK）直连修复：按官方语义释放会话 + 自动重试
 
